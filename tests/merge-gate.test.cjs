@@ -1,9 +1,15 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const gate = require('../skills/init/templates/github/scripts/devflow-merge-gate.cjs');
 
 const BASE = 'main';
+const REVIEW = 'devflow/review';
+const baseKey = createHash('sha256').update(BASE).digest('hex');
+const reviewStatus = (number, state, login = 'github-actions[bot]') => ({
+  context: REVIEW, state, creator: { login }, description: `Review [#${number}:${baseKey}]`,
+});
 const CONFIG = (over = {}) => ({
   baseBranch: BASE,
   review: { github: true }, // T2.9: existing fixtures run with the GitHub review on, as in 2.9.0
@@ -180,7 +186,7 @@ function makeEnv({
 }
 
 const green = (n) => ({
-  runs: { [`sha${n}`]: [{ name: 'devflow/review', status: 'completed', conclusion: 'success', id: 1, started_at: '2026-01-01' }] },
+  statuses: { [`sha${n}`]: [reviewStatus(n, 'success')] },
 });
 
 async function run(env, config) {
@@ -261,13 +267,13 @@ test('dryRun behind: no updateBranch', async () => {
   assert.equal(env.decisions()[0].action, 'would update');
 });
 
-test('pending check is skipped', async () => {
+test('pending review status is skipped', async () => {
   const env = makeEnv({
     prs: [makePr(1)],
-    runs: { sha1: [{ name: 'devflow/review', status: 'in_progress', conclusion: null, id: 1, started_at: 'x' }] },
+    statuses: { sha1: [reviewStatus(1, 'pending')] },
   });
   await run(env, CONFIG());
-  assert.match(env.decisions()[0].reason, /waiting for devflow\/review: in_progress/);
+  assert.match(env.decisions()[0].reason, /waiting for devflow\/review: pending/);
   assert.equal(env.names('pulls.merge').length, 0);
 });
 
@@ -276,20 +282,20 @@ test('latest run wins over an older success', async () => {
     prs: [makePr(1)],
     runs: {
       sha1: [
-        { name: 'devflow/review', status: 'completed', conclusion: 'success', id: 1, started_at: '2026-01-01T00:00:00Z' },
-        { name: 'devflow/review', status: 'completed', conclusion: 'failure', id: 2, started_at: '2026-01-02T00:00:00Z' },
+        { name: 'test', status: 'completed', conclusion: 'success', id: 1, started_at: '2026-01-01T00:00:00Z' },
+        { name: 'test', status: 'completed', conclusion: 'failure', id: 2, started_at: '2026-01-02T00:00:00Z' },
       ],
     },
   });
-  await run(env, CONFIG());
+  await run(env, CONFIG({ requiredChecks: ['test'] }));
   assert.match(env.decisions()[0].reason, /failure/);
 });
 
 test('failing commit status is skipped; success status counts as green', async () => {
-  const bad = makeEnv({ prs: [makePr(1)], statuses: { sha1: [{ context: 'devflow/review', state: 'failure' }] } });
+  const bad = makeEnv({ prs: [makePr(1)], statuses: { sha1: [reviewStatus(1, 'failure')] } });
   await run(bad, CONFIG());
   assert.match(bad.decisions()[0].reason, /waiting for devflow\/review: failure/);
-  const ok = makeEnv({ prs: [makePr(1)], statuses: { sha1: [{ context: 'devflow/review', state: 'success' }, { context: 'devflow/review', state: 'failure' }] } });
+  const ok = makeEnv({ prs: [makePr(1)], statuses: { sha1: [reviewStatus(1, 'success'), reviewStatus(1, 'failure')] } });
   await run(ok, CONFIG());
   assert.equal(ok.decisions()[0].action, 'merged');
 });
@@ -393,7 +399,7 @@ test('dryRun all green: no mutations, "would merge"', async () => {
 });
 
 test('two eligible PRs: only one merged per run', async () => {
-  const env = makeEnv({ prs: [makePr(2), makePr(1)], ...green(1), runs: { ...green(1).runs, ...green(2).runs } });
+  const env = makeEnv({ prs: [makePr(2), makePr(1)], statuses: { ...green(1).statuses, ...green(2).statuses } });
   await run(env, CONFIG());
   assert.equal(env.names('pulls.merge').length, 1);
   assert.equal(env.names('pulls.merge')[0][1].pull_number, 1);
@@ -463,7 +469,7 @@ test('candidates are ordered by the linked issue priority, then PR number', asyn
       102: { state: 'open', body: '', labels: [] },
       103: { state: 'open', body: '', labels: [{ name: 'priority:critical' }] },
     },
-    ...green(1), runs: { ...green(1).runs, ...green(2).runs, ...green(3).runs, ...green(4).runs },
+    statuses: { ...green(1).statuses, ...green(2).statuses, ...green(3).statuses, ...green(4).statuses },
   });
   await run(env, CONFIG());
   assert.deepEqual(env.decisions().map((d) => d.pr), ['#3', '#4', '#2', '#1']);
@@ -474,7 +480,7 @@ test('priority never loosens the rules: a critical risk:high PR is still skipped
   const env = makeEnv({
     prs: [makePr(1, { labels: [{ name: 'devflow' }, { name: 'risk:high' }] }), makePr(2)],
     issues: { 101: { state: 'open', body: '', labels: [{ name: 'priority:critical' }] }, 102: { state: 'open', body: '', labels: [] } },
-    ...green(1), runs: { ...green(1).runs, ...green(2).runs },
+    statuses: { ...green(1).statuses, ...green(2).statuses },
   });
   await run(env, CONFIG());
   assert.equal(env.decisions()[0].pr, '#1');
@@ -554,12 +560,12 @@ test('a high-path PR is not auto-updated when behind', async () => {
 });
 
 test('devflow/review status counts only from github-actions[bot]', async () => {
-  const user = { creator: { login: 'mallory' }, context: 'devflow/review', state: 'success' };
+  const user = reviewStatus(1, 'success', 'mallory');
   const bad = makeEnv({ prs: [makePr(1)], statuses: { sha1: [user] } });
   await run(bad, CONFIG());
   assert.equal(bad.decisions()[0].action, 'skipped');
   assert.match(bad.decisions()[0].reason, /waiting for devflow\/review/);
-  const bot = { creator: { login: 'github-actions[bot]' }, context: 'devflow/review', state: 'success' };
+  const bot = reviewStatus(1, 'success');
   const ok = makeEnv({ prs: [makePr(1)], statuses: { sha1: [user, bot] } });
   await run(ok, CONFIG());
   assert.equal(ok.decisions()[0].action, 'merged');
@@ -573,7 +579,6 @@ test('other status contexts are not restricted to the bot', async () => {
   const env = makeEnv({
     prs: [makePr(1)],
     statuses: { sha1: [{ creator: { login: 'ci-user' }, context: 'ci/build', state: 'success' }] },
-    ...green(1),
   });
   await run(env, CONFIG({ requiredChecks: ['ci/build'] }));
   assert.equal(env.decisions()[0].action, 'merged');
@@ -604,7 +609,6 @@ const dec = (env, n) => env.decisions().find((d) => Number(String(d.pr).replace(
 const updatedFor = (env) => env.names('pulls.updateBranch').map(([, a]) => a.pull_number);
 const runOf = (name, status, conclusion = null) => ({ name, status, conclusion, id: 1, started_at: '2026-01-01' });
 const stat = (context, state) => ({ context, state });
-const REVIEW = 'devflow/review';
 
 // T4.1
 test('test_t4_1_three_behind_prs_only_the_first_is_updated', async () => {
@@ -676,16 +680,17 @@ test('test_t4_5_mergeable_null_does_not_take_the_slot', async () => {
 
 // T4.6
 const T46 = {
-  'pending status': { statuses: { sha1: [stat(REVIEW, 'pending')] } },
-  'queued run': { runs: { sha1: [runOf(REVIEW, 'queued')] } },
-  'in_progress run': { runs: { sha1: [runOf(REVIEW, 'in_progress')] } },
+  'pending status': { statuses: { sha1: [reviewStatus(1, 'pending')] } },
+  'queued run': { runs: { sha1: [runOf('test', 'queued')] } },
+  'in_progress run': { runs: { sha1: [runOf('test', 'in_progress')] } },
 };
 for (const [name, c] of Object.entries(T46)) {
   test(`test_t4_6_in_flight_${name.replace(/\W+/g, '_')}_holds_the_slot`, async () => {
     const env = makeEnv({ prs: [makePr(1), makePr(2)], behind: { 2: 2 }, ...c });
-    await run(env, CONFIG());
+    const check = c.statuses ? REVIEW : 'test';
+    await run(env, CONFIG({ requiredChecks: [check] }));
     assert.equal(dec(env, 1).action, 'skipped');
-    assert.match(dec(env, 1).reason, /waiting for devflow\/review/);
+    assert.ok(dec(env, 1).reason.startsWith(`waiting for ${check}: `));
     assert.equal(dec(env, 2).action, 'deferred');
     assert.equal(dec(env, 2).reason, WAIT);
     assert.equal(env.names('pulls.updateBranch').length, 0);
@@ -694,7 +699,7 @@ for (const [name, c] of Object.entries(T46)) {
 
 // T4.7
 test('test_t4_7_up_to_date_with_failed_check_does_not_hold_the_slot', async () => {
-  const env = makeEnv({ prs: [makePr(1), makePr(2)], behind: { 2: 2 }, statuses: { sha1: [stat(REVIEW, 'failure')] } });
+  const env = makeEnv({ prs: [makePr(1), makePr(2)], behind: { 2: 2 }, statuses: { sha1: [reviewStatus(1, 'failure')] } });
   await run(env, CONFIG());
   assert.equal(dec(env, 1).action, 'skipped');
   assert.match(dec(env, 1).reason, /waiting for devflow\/review/);
@@ -763,16 +768,16 @@ test('test_t4_13_a_missing_check_does_not_hold_the_slot', async () => {
 const TWO = ['devflow/review', 'test'];
 const T414 = {
   'status pending, run failure': {
-    statuses: { sha1: [stat(REVIEW, 'pending')] }, runs: { sha1: [runOf('test', 'completed', 'failure')] },
+    statuses: { sha1: [reviewStatus(1, 'pending')] }, runs: { sha1: [runOf('test', 'completed', 'failure')] },
   },
   'swapped: status failure, run in_progress': {
-    statuses: { sha1: [stat(REVIEW, 'failure')] }, runs: { sha1: [runOf('test', 'in_progress')] },
+    statuses: { sha1: [reviewStatus(1, 'failure')] }, runs: { sha1: [runOf('test', 'in_progress')] },
   },
   'test cancelled': {
-    statuses: { sha1: [stat(REVIEW, 'pending')] }, runs: { sha1: [runOf('test', 'completed', 'cancelled')] },
+    statuses: { sha1: [reviewStatus(1, 'pending')] }, runs: { sha1: [runOf('test', 'completed', 'cancelled')] },
   },
   'test status error': {
-    statuses: { sha1: [stat(REVIEW, 'pending'), stat('test', 'error')] },
+    statuses: { sha1: [reviewStatus(1, 'pending'), stat('test', 'error')] },
   },
 };
 for (const [name, c] of Object.entries(T414)) {
@@ -787,10 +792,10 @@ for (const [name, c] of Object.entries(T414)) {
 // T4.15
 for (const status of ['waiting', 'requested']) {
   test(`test_t4_15_${status}_run_does_not_hold_the_slot`, async () => {
-    const env = makeEnv({ prs: [makePr(1), makePr(2)], behind: { 2: 2 }, runs: { sha1: [runOf(REVIEW, status)] } });
-    await run(env, CONFIG());
+    const env = makeEnv({ prs: [makePr(1), makePr(2)], behind: { 2: 2 }, runs: { sha1: [runOf('test', status)] } });
+    await run(env, CONFIG({ requiredChecks: ['test'] }));
     assert.equal(dec(env, 1).action, 'skipped');
-    assert.match(dec(env, 1).reason, /waiting for devflow\/review/);
+    assert.match(dec(env, 1).reason, /waiting for test/);
     assert.equal(dec(env, 2).action, 'updated');
   });
 }
@@ -798,7 +803,7 @@ for (const status of ['waiting', 'requested']) {
 // T4.16
 for (const [label, names] of [['review first', TWO], ['review last', [...TWO].reverse()]]) {
   test(`test_t4_16_running_next_to_missing_holds_the_slot_${label.replace(/\W+/g, '_')}`, async () => {
-    const env = makeEnv({ prs: [makePr(1), makePr(2)], behind: { 2: 2 }, statuses: { sha1: [stat(REVIEW, 'pending')] } });
+    const env = makeEnv({ prs: [makePr(1), makePr(2)], behind: { 2: 2 }, statuses: { sha1: [reviewStatus(1, 'pending')] } });
     await run(env, CONFIG({ requiredChecks: names }));
     assert.equal(dec(env, 1).action, 'skipped');
     assert.equal(dec(env, 2).action, 'deferred');
@@ -967,7 +972,7 @@ test('test_t2_5_stale_review_status_ignored_when_off', async () => {
   const env = makeEnv({
     prs: [makePr(1)],
     ...ciRun(1),
-    statuses: { sha1: [{ context: 'devflow/review', state: 'failure' }] },
+    statuses: { sha1: [{ context: REVIEW, state: 'failure' }] },
   });
   await run(env, T2CONFIG(false));
   assert.equal(env.decisions()[0].action, 'merged');
@@ -1012,7 +1017,7 @@ test('test_t2_7_refuses_empty_required_checks_either_flag', async () => {
 test('test_t2_8_review_status_requires_bot_creator_when_on', async () => {
   const mk = (login) => ({
     prs: [makePr(1)],
-    statuses: { sha1: [{ creator: { login }, context: 'devflow/review', state: 'success' }] },
+    statuses: { sha1: [reviewStatus(1, 'success', login)] },
   });
   const cfg = T2CONFIG(true, { requiredChecks: ['devflow/review'] });
   const user = makeEnv(mk('alice'));
@@ -1024,7 +1029,7 @@ test('test_t2_8_review_status_requires_bot_creator_when_on', async () => {
 });
 
 // T2.9: the shared CONFIG fixture now sets review.github: true; every test above this block runs against it.
-test('test_t2_9_flag_on_matches_290', async () => {
+test('test_t2_9_flag_on_accepts_bound_review_pass', async () => {
   assert.equal(CONFIG().review.github, true);
   const env = makeEnv({ prs: [makePr(1)], ...green(1) });
   await run(env, CONFIG());
