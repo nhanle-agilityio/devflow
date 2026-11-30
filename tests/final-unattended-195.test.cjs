@@ -124,7 +124,10 @@ async function runIssue(claimPresent) {
     const label = o.label;
     calls.push({ label, prompt });
     if (label === 'select issues') return { issues: [{ number: 7, title: 'Task', body: '', labels, dependsOn: [], parents: [] }], skipped: [] };
-    if (label.startsWith('claim check')) return { claimPresent };
+    if (label.startsWith('claim check')) return {
+      issueOpen: true, issueLabels: labels, lastBlockedAt: null,
+      claims: claimPresent ? [{ claimId, commentId: 1, createdAt: now }] : [],
+    };
     if (label.startsWith('claim #')) return { taken: false, assignedByRun: false, labels, claims: [{ claimId, commentId: 1, createdAt: now }] };
     if (label.startsWith('branch')) return { ok: true, branch: 'feat/7-task' };
     if (label.startsWith('plan')) return { status: 'ready', plan: 'Implement the task', qaFiles: [], devFiles: ['src/x.js'], questions: [], acceptanceCriteria: 0 };

@@ -65,7 +65,10 @@ async function run(args, opts = {}) {
         skipped: [],
       };
     }
-    if (l.startsWith('claim check')) return { claimPresent: true };
+    if (l.startsWith('claim check')) return {
+      issueOpen: true, issueLabels: opts.labels || ['risk:high'], lastBlockedAt: null, additionalCloses: [],
+      claims: [{ commentId: 10 + n, claimId: args.claimId, createdAt: '2026-01-01T00:00:05Z' }],
+    };
     if (l.startsWith('claim')) return { taken: false, claims: [{ commentId: 10 + n, claimId: args.claimId, createdAt: '2026-01-01T00:00:05Z' }], labels: opts.labels || ['risk:high'], specPath: '', introducedBy: false };
     if (l.startsWith('release')) return { ok: true };
     if (l.startsWith('integrate')) return { ok: true, integrationSha: 'abc1234def', merged: ['a', 'b'] };
@@ -84,7 +87,7 @@ async function run(args, opts = {}) {
       if (opts.checkFirstFails && c === 1) return { passed: false, failures: [{ check: 'test', output: 'boom' }] };
       return { passed: true, failures: [] };
     }
-    if (l.startsWith('verify')) return { ran: true, mode: 'http', steps: [], notes: '' };
+    if (l.startsWith('verify')) return { ran: true, mode: 'http', steps: [], notes: '', head: 'a'.repeat(40) };
     if (l.startsWith('scan')) return { scanned: true, hits: [], changedFiles: changed, files: changed };
     if (l.startsWith('review')) {
       const k = calls.filter((x) => x.l.startsWith('review')).length - 1;

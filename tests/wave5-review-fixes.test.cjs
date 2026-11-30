@@ -33,7 +33,10 @@ async function resumedRun(body) {
     if (label === 'select issues') {
       return { issues: [{ number: 1, title: 'Issue 1', labels, dependsOn: [], parents: [], body }], skipped: [] };
     }
-    if (label.startsWith('claim check')) return { claimPresent: true };
+    if (label.startsWith('claim check')) return {
+      issueOpen: true, issueLabels: labels, lastBlockedAt: null, additionalCloses: [],
+      claims: [{ commentId: 11, claimId: args.claimId, createdAt: '2026-01-01T00:00:05Z' }],
+    };
     if (stage === 'claim') {
       return { taken: false, claims: [{ commentId: 11, claimId: 'C-me', createdAt: new Date().toISOString() }], labels, specPath: '', introducedBy: false };
     }

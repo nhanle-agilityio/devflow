@@ -58,7 +58,10 @@ async function runIssue({ risk = 'high', qaFiles = [qaFile], devFiles = [devFile
       taken: false, assignedByRun: false, labels, specPath: '', retryCount: 0,
       claims: [{ claimId, commentId: 1, createdAt: '2026-11-27T12:00:00Z' }],
     },
-    'claim check': { claimPresent: true },
+    'claim check': {
+      issueOpen: true, issueLabels: labels, lastBlockedAt: null, additionalCloses: [],
+      claims: [{ claimId, commentId: 1, createdAt: '2026-11-27T12:00:00Z' }],
+    },
     branch: { ok: true, branch: 'feat/7-health' },
     plan: {
       status: 'ready', plan: 'Add health check', questions: [], qaFiles, devFiles,
@@ -69,9 +72,9 @@ async function runIssue({ risk = 'high', qaFiles = [qaFile], devFiles = [devFile
     fix: implemented,
     'qa-fix': { ...implemented, filesChanged: qaFiles },
     commit: { ok: true, commits: ['abc test(#7): health', 'def feat(#7): health'], redConfirmed: true },
-    check: { passed: true, failures: [] },
+    check: { passed: true, failures: [], head: 'a'.repeat(40) },
     verify: {
-      ran: true, mode: 'http', notes: '',
+      ran: true, mode: 'http', head: 'a'.repeat(40), notes: '',
       steps: [{ action: 'GET /health', expected: '200', actual: '200', pass: true }],
     },
     'changed-files': { ok: true, files: devFiles },

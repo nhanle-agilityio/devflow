@@ -115,7 +115,10 @@ async function run({ question, redOutput, missingEnv = false, chain = false, nex
         skipped: [],
       };
     }
-    if (label.startsWith('claim check')) return { claimPresent: true };
+    if (label.startsWith('claim check')) return {
+      issueOpen: true, issueLabels: labels, lastBlockedAt: null, additionalCloses: [],
+      claims: [{ commentId: 10 + n, claimId: args.claimId, createdAt: '2026-01-01T00:00:05Z' }],
+    };
     if (stage === 'claim') {
       const claim = { commentId: 10 + n, claimId: args.claimId, createdAt: new Date().toISOString() };
       return { taken: false, claims: claimMissing ? [] : [claim], labels, specPath: '', introducedBy: false };
@@ -132,7 +135,7 @@ async function run({ question, redOutput, missingEnv = false, chain = false, nex
       };
     }
     if (stage === 'check') {
-      if (n === 1 && missingEnv) return { ok: false, error: SECRET_OUTPUT };
+      if (n === 1 && missingEnv) return { ok: false, error: 'Required environment probe failed', requirement: { code: 'ENOENT', detail: SECRET_OUTPUT } };
       if (n === 1 && redOutput) return { passed: false, failures: [{ check: 'test', output: redOutput }] };
       return { passed: true, failures: [] };
     }

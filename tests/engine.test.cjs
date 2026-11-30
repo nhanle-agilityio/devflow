@@ -15,6 +15,7 @@ const CFG = {
   specDir: 'docs/specs',
 };
 const BASE = { config: CFG, limit: 3, startBranch: 'main', prTemplatePath: '', claimId: 'C-me', pluginRoot: '/plugin' };
+const checkHead = 'a'.repeat(40);
 const QA = { qaFiles: ['tests/test_a.py'], devFiles: ['src/x.py'] };
 
 // opts: per-stage overrides, each a function of the issue number or a plain value.
@@ -33,11 +34,19 @@ async function run(args, opts = {}) {
     if (result !== undefined) return result;
     if (l === 'select issues') {
       return {
-        issues: (args.issues || []).map((i) => ({ number: i, title: 't' + i, labels: opts.selectLabels ? opts.selectLabels(i) : opts.labels || [], body: opts.body !== undefined ? pick(opts.body, i) : 'spec docs/specs/a.md', dependsOn: [], parents: opts.parents ? pick(opts.parents, i) : [], ...(opts.resumeBranch ? { resumeBranch: pick(opts.resumeBranch, i) } : {}) })),
+        issues: (args.issues || []).map((i) => ({ number: i, title: 't' + i, labels: opts.selectLabels ? opts.selectLabels(i) : opts.labels || [], body: opts.body !== undefined ? pick(opts.body, i) : 'spec docs/specs/a.md', dependsOn: [], parents: opts.parents ? pick(opts.parents, i) : [], ...(opts.resumeBranch ? { resumeBranch: pick(opts.resumeBranch, i), resumePrNumber: 100 + i } : {}) })),
         skipped: [],
       };
     }
-    if (l.startsWith('claim check')) return { claimPresent: true };
+    if (l.startsWith('claim check')) {
+      const issueLabels = opts.claimLabels !== undefined ? pick(opts.claimLabels, n) : opts.selectLabels ? opts.selectLabels(n) : opts.labels || [];
+      return {
+        issueOpen: true, issueLabels, lastBlockedAt: null, additionalCloses: [],
+        claims: [{ commentId: 10 + n, claimId: args.claimId, createdAt: '2026-01-01T00:00:05Z' }],
+        ...(opts.resumeBranch ? { prState: 'open', prLabels: [] } : {}),
+        ...pick(opts.shipRead, n),
+      };
+    }
     if (l.startsWith('claim')) {
       if (pick(opts.claimProblem, n)) return { taken: false, claims: [], problem: pick(opts.claimProblem, n) };
       if (pick(opts.taken, n)) return { taken: true, takenBy: 'agent:in-progress', claims: [] };
@@ -56,7 +65,7 @@ async function run(args, opts = {}) {
     }
     if (l.startsWith('release')) return { ok: true };
     if (l.startsWith('integrate')) return Object.assign({ ok: true, integrationSha: 'abc1234def', merged: ['a', 'b'] }, pick(opts.integrateOut, n) || {});
-    if (l.startsWith('branch')) return Object.assign({ ok: true, branch: 'feat/' + n + '-x' }, pick(opts.branch, n) || {});
+    if (l.startsWith('branch')) return Object.assign({ ok: true, branch: pick(opts.resumeBranch, n) || 'feat/' + n + '-x' }, pick(opts.branch, n) || {});
     if (l.startsWith('plan')) {
       const t6 = { acceptanceCriteria: 0, httpOrE2eRows: false };
       const planRes = pick(opts.planBlocked, n)
@@ -90,9 +99,9 @@ async function run(args, opts = {}) {
         if (f) return { passed: false, failures: f };
       }
       if (opts.checkFirstFails && checkCalls[n] === 1) return { passed: false, failures: [{ check: 'test', output: 'boom' }] };
-      return { passed: true, failures: [] };
+      return { passed: true, failures: [], head: checkHead };
     }
-    if (l.startsWith('verify')) return Object.assign({ ran: true, mode: 'http', steps: [], notes: '' }, pick(opts.verify, n) || {});
+    if (l.startsWith('verify')) return Object.assign({ ran: true, mode: 'http', steps: [], notes: '', head: checkHead }, pick(opts.verify, n) || {});
     // The scan agent runs bin/devflow-scan and returns its hits; the stub scans opts.diff with the same helpers.
     if (l.startsWith('scan')) {
       const text = pick(opts.diff, n);
@@ -591,39 +600,55 @@ test('T17.3 follow-up without file:line writes only the Found in: line', async (
   assert.match(ship, /no known location[^.]*only the "Found in:" line/);
 });
 
+async function epicClosures(shipRead = {}, body = T17_EPIC_BODY) {
+  const rd = { specRead: 'epic #92', epicRead: true };
+  const { calls } = await run({ ...BASE, issues: [1] }, { body, planOut: rd, devOut: rd, shipRead });
+  const ship = prompt(calls, 'ship');
+  const payload = JSON.parse(ship.split("<<'DEVFLOW_PR_JSON'\n")[1].split('\nDEVFLOW_PR_JSON')[0]);
+  return { read: prompt(calls, 'claim check'), ship, payload };
+}
+
 test('T17.5 ship of the last open sub-issue adds Closes for each open Resolves issue', async () => {
-  const ship = await shipFor();
-  assert.match(ship, /read epic #92/);
-  assert.match(ship, /"Resolves:" line/);
-  assert.match(ship, /last open sub-issue/);
-  assert.match(ship, /the issue being shipped counts as open/);
-  assert.match(ship, /"Closes #<n>" line for each listed issue that is still open/);
+  const { read, payload } = await epicClosures({ additionalCloses: [{ number: 42, labels: [] }, { number: 43, labels: [] }] });
+  assert.match(read, /Read epic #92/);
+  assert.match(read, /"Resolves:" line/);
+  assert.match(read, /last open sub-issue/);
+  assert.match(read, /Count the issue being shipped as open/);
+  assert.match(read, /return additionalCloses with the number and labels of each listed issue that is still open/);
+  assert.deepEqual(payload.closes, [1, 42, 43]);
 });
 
 test('T17.6 no Closes lines when another sub-issue of the epic is still open', async () => {
-  const ship = await shipFor();
-  assert.match(ship, /another sub-issue of the epic is still open[^.]*add no "Closes/);
+  const { read, payload } = await epicClosures();
+  assert.match(read, /another sub-issue is still open[^.]*additionalCloses=\[\]/);
+  assert.deepEqual(payload.closes, [1]);
 });
 
 test('T17.7 a listed issue that is already closed gets no Closes line', async () => {
-  const ship = await shipFor();
-  assert.match(ship, /that is already closed gets no "Closes/);
+  const { read, payload } = await epicClosures({ additionalCloses: [{ number: 42, labels: [] }] });
+  assert.match(read, /Omit already-closed issues/);
+  assert.deepEqual(payload.closes, [1, 42]);
 });
 
 test('T17.8 nonexistent or other-repository numbers are skipped with a note in the PR body', async () => {
-  const ship = await shipFor();
-  assert.match(ship, /does not exist or belongs to another repository[^.]*skip[^.]*note in the PR body/i);
+  const note = 'Skipped other/repo#5';
+  const { read, payload } = await epicClosures({ closureNotes: [note] });
+  assert.match(read, /For each missing or cross-repository number add a closureNotes entry naming it/);
+  assert.deepEqual(payload.closes, [1]);
+  assert.ok(payload.reviewNotes.includes(note));
 });
 
 test('T17.9 epic without a Resolves line adds no Closes lines', async () => {
-  const ship = await shipFor();
-  assert.match(ship, /no "Resolves:" line[^.]*add no "Closes/);
+  const { read, payload } = await epicClosures();
+  assert.match(read, /no "Resolves:" line[^.]*additionalCloses=\[\]/);
+  assert.deepEqual(payload.closes, [1]);
 });
 
 test('T17 an issue without an epic gets no epic Closes step', async () => {
-  const ship = await shipFor('plain issue');
+  const { read, ship, payload } = await epicClosures({}, 'plain issue');
   assert.match(ship, /Ship issue #1/);
-  assert.doesNotMatch(ship, /"Resolves:" line/);
+  assert.doesNotMatch(read, /"Resolves:" line/);
+  assert.deepEqual(payload.closes, [1]);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1115,11 +1140,12 @@ const step0 = (calls) => {
 
 // T8.1
 test('test_t8_1_ship_step_0_reuses_an_open_pr', async () => {
-  const { calls } = await run({ ...BASE, issues: [1] });
+  const { calls } = await run({ ...BASE, issues: [1] }, { shipRead: { prNumber: 101, prLabels: [] } });
   const s = step0(calls);
   assert.ok(s, 'ship prompt has a step 0');
   assert.match(s, /open PR/i);
   assert.match(s, /o\/r/);
+  assert.match(s, /open PR #101/);
   assert.match(s, /feat\/1-x/);
   assert.match(s, /push/i);
   assert.match(s, /base/i);
@@ -1141,7 +1167,7 @@ test('test_t8_2_ship_step_0_intended_base_follows_stacking', async () => {
 
 // T8.3
 test('test_t8_3_reused_true_adds_a_note', async () => {
-  const { rep } = await run({ ...BASE, issues: [1] }, { ship: { prNumber: 42, reused: true } });
+  const { rep } = await run({ ...BASE, issues: [1] }, { shipRead: { prNumber: 42, prLabels: [] }, ship: { prNumber: 42, reused: true } });
   assert.equal(rep[0].status, 'pr');
   assert.equal(rep[0].prNumber, 42);
   assert.match(rep[0].notes.join('\n'), /reused open PR #42/);
@@ -1166,12 +1192,12 @@ test('test_t8_5_reused_false_or_missing_adds_no_note', async () => {
 });
 
 // T8.6
-test('test_t8_6_reuse_never_removes_labels', async () => {
-  const { calls } = await run({ ...BASE, issues: [1] });
-  const s = step0(calls);
-  assert.match(s, /risk:high/);
-  assert.match(s, /(never|not|without) remov/i);
-  assert.match(s, /already on/i);
+test('test_t8_6_reuse_retains_high_risk_and_removes_stale_low', async () => {
+  const { calls } = await run({ ...BASE, issues: [1] }, { shipRead: { prNumber: 101, prLabels: ['risk:high', 'risk:low'] } });
+  const ship = prompt(calls, 'ship');
+  assert.match(ship, /PR #101 already has risk:high/);
+  assert.match(ship, /Keep all existing labels except as specified here/);
+  assert.match(ship, /Remove "risk:low" from the PR if present\. Never remove "risk:high"\./);
 });
 
 // T8.8
@@ -1211,8 +1237,8 @@ test('test_t8_10_an_issue_in_review_is_not_selected_or_claimed', async () => {
 
 // T8.11 (Decision 2026-11-13): reused stacked PR retargets to the base when step 1b finds the parent merged.
 test('test_t8_11_reused_stacked_pr_retargets_to_base_when_parent_merged', async () => {
-  const parents = () => [{ issue: 9, prNumber: 90, branch: 'feat/9-p', inRun: false }];
-  const { calls } = await run({ ...BASE, issues: [1] }, { parents });
+  const parents = () => [{ issue: 9, prNumber: 90, branch: 'feat/9-p', headRepo: 'o/r', risk: 'low', inRun: false }];
+  const { calls } = await run({ ...BASE, issues: [1] }, { parents, shipRead: { prNumber: 101, prLabels: [] } });
   const p = prompt(calls, 'ship');
   const s = step0(calls);
   assert.match(s, /feat\/9-p/, 'step 0 names the parent branch as the normal base');
@@ -1230,8 +1256,8 @@ test('test_t8_11_reused_stacked_pr_retargets_to_base_when_parent_merged', async 
 const MARK = 'MARKER-7f3a';
 const MCP_RE = /Use the GitHub MCP server for every GitHub operation/;
 const PARENTS2 = () => [
-  { issue: 8, prNumber: 80, branch: 'feat/8-p', inRun: false },
-  { issue: 9, prNumber: 90, branch: 'feat/9-p', inRun: false },
+  { issue: 8, prNumber: 80, branch: 'feat/8-p', headRepo: 'o/r', risk: 'low', inRun: false },
+  { issue: 9, prNumber: 90, branch: 'feat/9-p', headRepo: 'o/r', risk: 'low', inRun: false },
 ];
 const noteText = (rep, i = 0) => (rep[i].notes || []).join('\n');
 const readsFromGithub = /read[^.\n]*#1[^.\n]*o\/r[^.\n]*from GitHub/i;
@@ -2186,20 +2212,20 @@ test('T7.7 a base conflict on a resumed branch goes to Integrate, which resolves
   assert.equal(rep[0].status, 'pr');
   assert.ok(has(calls, 'integrate'));
   const p = prompt(calls, 'integrate');
-  assert.match(p, /git merge --no-edit origin\/main/);
+  assert.match(p, /devflow-run" merge --issue 12 --ref origin\/main/);
   assert.match(p, /src\/x\.py/);
   assert.match(p, /resolve/i);
   assert.match(prompt(calls, 'branch'), /baseConflict=true/);
 });
 
 test('T7.7c stacked on one parent: Integrate re-runs the merge Branch aborted (the parent branch) once, not twice', async () => {
-  const parents = [{ branch: 'feat/11-p', prNumber: 50, issue: 11 }];
+  const parents = [{ branch: 'feat/11-p', prNumber: 50, headRepo: 'o/r', risk: 'low', issue: 11 }];
   const { rep, calls } = await run({ ...BASE, issues: [12] }, { ...T7_LABELS, parents, branch: { branch: 'feat/12-foo', resumed: true, commits: ['abc x'], baseConflict: true, conflictFiles: ['src/x.py'] } });
   assert.equal(rep[0].status, 'pr');
   const p = prompt(calls, 'integrate');
   assert.match(p, /merging origin\/feat\/11-p into it conflicts in/);
-  assert.match(p, /git merge --no-edit origin\/feat\/11-p` first/);
-  assert.ok(!/git merge --no-edit origin\/main/.test(p));
+  assert.match(p, /devflow-run" merge --issue 12 --ref origin\/feat\/11-p` first/);
+  assert.doesNotMatch(p, /--ref origin\/main/);
   assert.match(p, /the only parent was merged in the base merge above, so skip this step/);
 });
 

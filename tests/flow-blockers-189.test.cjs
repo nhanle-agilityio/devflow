@@ -155,7 +155,7 @@ test('F5 a blocked issue parks its uncommitted work and names the stash in the c
 
 // F6
 test('F6 after a blocked issue, the next chained issue with a PR parent is reported as stacked on it', async () => {
-  const parents = { 2: [{ issue: 9, prNumber: 25, branch: 'feat/9-x', inRun: false }] };
+  const parents = { 2: [{ issue: 9, prNumber: 25, branch: 'feat/9-x', headRepo: 'o/r', risk: 'low', inRun: false }] };
   const { rep } = await engine({ ...ARGS, issues: [1, 2], chain: true }, { blockPlan: [1], parents });
   const second = rep.find((r) => r.issue === 2);
   assert.ok(second, JSON.stringify(rep));

@@ -92,7 +92,7 @@ test('M1.6 the engine maps check JSON and attributes QA failures', async () => {
     agentResult(prompt, { label }) {
       if (!label.startsWith('check')) return;
       assert.match(prompt, /node "\/plugin\/bin\/devflow-run" check/);
-      if (!first) return { ok: true, passed: true, checks: [] };
+      if (!first) return { ok: true, passed: true, checks: [{ name: 'test', exitCode: 0, timedOut: false }], head: 'a'.repeat(40) };
       first = false;
       return { ok: true, passed: false, checks: [{ name: 'test', exitCode: 1, timedOut: false, outputTail: 'tests/a.test.cjs: failed' }] };
     },
