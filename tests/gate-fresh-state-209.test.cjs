@@ -58,11 +58,12 @@ function makeEnv({ prs = [], issues = [], files = {}, behind = {}, green = [], o
       update: api('retarget', ({ pull_number, base }) => { findPr(pull_number).base.ref = base; }),
       updateBranch: api('updateBranch', () => ({})),
       merge: api('merge', ({ pull_number }) => {
-        Object.assign(findPr(pull_number), { state: 'closed', merged: true });
+        Object.assign(findPr(pull_number), { state: 'closed', merged: true, merged_at: landed(0).merged_at });
         return { merged: true };
       }),
     },
     repos: {
+      getContent: api('content', () => ({})),
       compareCommitsWithBasehead: api('compare', ({ basehead }) => ({ behind_by: behind[basehead] || 0 })),
       listCommitStatusesForRef: api('statuses', () => []),
     },
@@ -137,8 +138,12 @@ function makeEnv({ prs = [], issues = [], files = {}, behind = {}, green = [], o
       warnings.length = 0;
       rows = [];
       failed = undefined;
-      const context = { repo: REPO, eventName, payload: { repository: { default_branch: 'main', private: true }, ...payload } };
-      await gate({ github, reader, context, core, config: { ...config, mergeGate: { ...config.mergeGate, enabled, dryRun } } });
+      const context = {
+        repo: REPO, eventName, ref: 'refs/heads/main',
+        payload: { repository: { default_branch: 'main', private: true }, ...payload },
+      };
+      const runGit = api('pushDelete', () => ({}));
+      await gate({ github, reader, context, core, runGit, config: { ...config, mergeGate: { ...config.mergeGate, enabled, dryRun } } });
       assert.equal(failed, undefined);
     },
   };
@@ -228,6 +233,48 @@ test('GA2.2 unknown mergeability, unmarked or replaced holds, and dry runs keep 
   assert.ok(observations[0] && observations[2] && observations[3], 'recorded holds require a fresh mergeability read');
 });
 
+test('GA2 recovers conflict ownership after interrupted history reads and comment edits', async () => {
+  for (const interrupted of ['events', 'editComment']) {
+    for (const replaced of [false, true]) {
+      const child = pr(2, { mergeable: false, mergeable_state: 'dirty' });
+      let failedOnce = false;
+      const env = makeEnv({
+        prs: [child], green: ['sha2'],
+        overrides: {
+          [interrupted]: (args, original) => {
+            if (!failedOnce && child.labels.some(({ name }) => name === BLOCKED)) {
+              failedOnce = true;
+              throw new Error('interrupted conflict record');
+            }
+            return original(args);
+          },
+        },
+      });
+      await env.run();
+      assert.ok(failedOnce);
+      assert.ok(child.labels.some(({ name }) => name === BLOCKED));
+      if (replaced) {
+        // Even the same account may have removed the conflict hold and applied its own new hold.
+        env.labelEvent(2, BLOCKED, 'unlabeled');
+        env.labelEvent(2, BLOCKED, 'labeled');
+      }
+      Object.assign(child, { mergeable: true, mergeable_state: 'clean' });
+      await env.run();
+      assert.equal(child.labels.some(({ name }) => name === BLOCKED), replaced, interrupted);
+      assert.equal(env.args('merge').length, replaced ? 0 : 1, interrupted);
+      assert.equal(env.args('removeLabel').length, replaced ? 0 : 1, interrupted);
+    }
+  }
+});
+
+test('GA2 Sync leaves conflict labels to the gate ownership check', () => {
+  const sync = readFileSync(join(__dirname, '../skills/sync/SKILL.md'), 'utf8');
+  const conflict = sync.split('## 3. Conflicts')[1].split('## 4. Review')[0];
+  assert.match(conflict, /Leave .*labels\.blocked.* on the PR and linked issues/i);
+  assert.match(conflict, /gate .*only .*hold[s]? it can verify/i);
+  assert.doesNotMatch(conflict, /remove .*labels\.blocked.*from the PR/i);
+});
+
 test('GA3.1 refresh a retargeted child before judging its diff, then require checks on the new head', async () => {
   for (const stillHigh of [false, true]) {
     const child = pr(2, { body: singleStack });
@@ -263,6 +310,29 @@ test('GA3.1 refresh a retargeted child before judging its diff, then require che
   }
 });
 
+test('GA3 refreshes a behind integrated child missing any verified parent landing before scanning risk', async () => {
+  for (const stillHigh of [true, false]) {
+    const child = pr(4, { body: multiStack });
+    const files = { 4: ['.github/workflows/parent.yml', 'src/app.js'] };
+    const behind = { [`${BASE}...sha4`]: 3, 'merge-sha2...sha4': 1, [`${BASE}...refreshed`]: stillHigh ? 1 : 0 };
+    const env = makeEnv({ prs: [landed(1), landed(2), landed(3), child], files, behind, green: ['sha4', 'refreshed'] });
+    await env.run();
+    assert.equal(env.action(4), 'updated');
+    assert.deepEqual(env.args('updateBranch').map((a) => a.expected_head_sha), ['sha4']);
+    assert.deepEqual(env.args('files'), []);
+    assert.deepEqual(env.args('checks'), []);
+
+    child.head.sha = 'refreshed';
+    files[4] = stillHigh ? ['.github/workflows/child.yml'] : ['src/app.js'];
+    await env.run();
+    assert.equal(env.action(4), stillHigh ? 'skipped' : 'merged');
+    assert.deepEqual(env.args('updateBranch'), []);
+    assert.deepEqual(env.args('merge').map((a) => a.sha), stillHigh ? [] : ['refreshed']);
+    if (stillHigh) assert.match(env.reason(4), /child\.yml.*human/);
+    else assert.deepEqual(env.args('checks').map((a) => a.ref), ['refreshed']);
+  }
+});
+
 test('GA4.1 fresh issue reads prevent an update after listing and a merge after checks', async () => {
   for (const duringChecks of [false, true]) {
     const child = pr(1, { body: 'Closes #10 and fixes #11' });
@@ -284,6 +354,22 @@ test('GA4.1 fresh issue reads prevent an update after listing and a merge after 
     await env.run();
     assert.equal(env.action(1), 'deferred');
     assert.match(env.reason(1), /#11.*workflow:working/);
+    assert.deepEqual(env.args('updateBranch'), []);
+    assert.deepEqual(env.args('merge'), []);
+  }
+});
+
+test('GA4 recognizes a colon-form closing reference before updates and merges', async () => {
+  for (const behind of [1, 0]) {
+    const child = pr(1, { body: behind ? 'CLOSES: #42' : 'Fixes: #42' });
+    const claimed = issue(42, { labels: behind ? names(CLAIM) : [] });
+    const env = makeEnv({
+      prs: [child], issues: [claimed], behind: { [`${BASE}...sha1`]: behind }, green: ['sha1'],
+      overrides: { checks: (args, original) => { claimed.labels = names(CLAIM); return original(args); } },
+    });
+    await env.run();
+    assert.equal(env.action(1), 'deferred');
+    assert.match(env.reason(1), /#42.*workflow:working/);
     assert.deepEqual(env.args('updateBranch'), []);
     assert.deepEqual(env.args('merge'), []);
   }
@@ -344,6 +430,7 @@ test('GA5.1 a retarget failure warns, keeps the branch, and cannot consume anoth
   assert.deepEqual(env.args('retarget').map((a) => a.pull_number), [3, 4]);
   assert.ok(env.warnings.some((warning) => /#3.*retarget denied/.test(warning)));
   assert.deepEqual(env.args('deleteRef'), []);
+  assert.deepEqual(env.args('pushDelete'), []);
 });
 
 test('GA5.2 an absent ref is successful cleanup and a surviving ref warns after the merge', async () => {
@@ -352,7 +439,7 @@ test('GA5.2 an absent ref is successful cleanup and a surviving ref warns after 
     const env = makeEnv({
       prs: [pr(1)], green: ['sha1'],
       overrides: {
-        deleteRef: () => { throw Object.assign(new Error('delete rejected'), { status: 422 }); },
+        pushDelete: () => { throw new Error('delete rejected'); },
         getRef: (args, original) => {
           if (absent) throw Object.assign(new Error('Not Found'), { status: 404 });
           return original(args);
@@ -360,9 +447,51 @@ test('GA5.2 an absent ref is successful cleanup and a surviving ref warns after 
       },
     });
     await env.run();
+    assert.equal(env.args('pushDelete').length, 1);
     outcomes.push([env.action(1), env.warnings.some((warning) => /delete rejected/.test(warning))]);
   }
   assert.deepEqual(outcomes, [['merged', false], ['merged', true]]);
+});
+
+test('GA5 keeps a merged branch used as an open PR head or base', async () => {
+  for (const side of ['head', 'base']) {
+    const parent = pr(1);
+    const other = pr(2, { labels: [], [side]: parent.head });
+    const env = makeEnv({
+      prs: [parent, other], green: ['sha1'],
+      overrides: {
+        // A new stacked PR appeared after the retarget phase.
+        list: (args, original) => args.base ? [] : original(args),
+      },
+    });
+    await env.run();
+    assert.equal(env.action(1), 'merged');
+    assert.deepEqual(env.args('deleteRef'), []);
+    assert.deepEqual(env.args('pushDelete'), []);
+  }
+});
+
+test('GA5 branch deletion leases the merged SHA and preserves a concurrent push', async () => {
+  let branchTip = 'sha1';
+  const env = makeEnv({
+    prs: [pr(1)], green: ['sha1'],
+    overrides: {
+      pushDelete: (args) => {
+        branchTip = 'new-commit';
+        assert.ok(args.includes('--force-with-lease=refs/heads/feat/1:sha1'));
+        assert.ok(args.includes(':refs/heads/feat/1'));
+        throw new Error('stale info');
+      },
+      deleteRef: () => { branchTip = null; },
+      getRef: () => ({ object: { sha: branchTip } }),
+    },
+  });
+  await env.run();
+  assert.equal(env.action(1), 'merged');
+  assert.equal(branchTip, 'new-commit');
+  assert.equal(env.args('pushDelete').length, 1);
+  assert.deepEqual(env.args('deleteRef'), []);
+  assert.ok(env.warnings.some((warning) => /could not delete.*stale info/.test(warning)));
 });
 
 test('GA5.3 the same-repo close pass closes the issue before auto-readying the epic', async () => {
@@ -385,6 +514,73 @@ test('GA5.3 the same-repo close pass closes the issue before auto-readying the e
   assert.deepEqual(normalReady, [], 'the normal pass leaves all same-repo auto-ready writes to the close pass');
   await env.run({ eventName: 'pull_request', payload: { action: 'closed', pull_request: parent } });
   assert.equal(env.comments.filter((c) => c.issue_number === 12 && c.body.includes('devflow-auto-ready')).length, 1);
+});
+
+test('GA5 scheduled recovery runs a missed close pass when the non-default base lacks the workflow', async () => {
+  const parent = { ...landed(1), body: 'Closes #11' };
+  const unmerged = pr(2, { state: 'closed', merged: false, body: 'Closes #22' });
+  const unrelated = issue(22);
+  const linked = issue(11, { body: 'Epic: #10' });
+  const dependent = issue(12, { body: 'Epic: #10\nDepends on #11' });
+  let workflowMissing = false;
+  const env = makeEnv({
+    prs: [parent, unmerged],
+    issues: [issue(10, { labels: names('epic:approved') }), linked, dependent, unrelated],
+    overrides: {
+      content: ({ ref }, original) => {
+        assert.equal(ref, BASE);
+        if (workflowMissing) throw Object.assign(new Error('not found'), { status: 404 });
+        return original();
+      },
+    },
+  });
+  await env.run();
+  assert.equal(linked.state, 'open', 'an installed close workflow owns the close pass');
+  workflowMissing = true;
+  await env.run({ dryRun: true });
+  assert.equal(linked.state, 'open');
+  assert.deepEqual(env.args('addLabels'), []);
+  await env.run({ payload: { repository: undefined } });
+  assert.equal(linked.state, 'closed');
+  assert.equal(unrelated.state, 'open');
+  assert.deepEqual(env.args('merge'), []);
+  assert.deepEqual(env.args('closeIssue').map(({ issue_number }) => issue_number), [11]);
+  const order = env.calls.map(([name]) => name);
+  assert.ok(order.indexOf('closeIssue') < order.indexOf('addLabels'));
+  assert.deepEqual(env.args('addLabels').map(({ issue_number }) => issue_number), [12]);
+  await env.run();
+  assert.deepEqual(env.args('closeIssue'), []);
+  assert.equal(env.comments.filter((c) => c.issue_number === 12 && c.body.includes('devflow-auto-ready')).length, 1);
+});
+
+test('GA5 close pass requires a fresh merge after the last reopen and complete issue history', async () => {
+  const cases = [
+    { reopened: '2025-12-31T00:00:00Z', closes: true },
+    { reopened: '2026-01-01T00:00:00Z' },
+    { reopened: '2026-01-02T00:00:00Z' },
+    { historyError: true },
+    { freshBase: 'other' },
+    { created: '2026-01-02T00:00:00Z' },
+  ];
+  for (const scenario of cases) {
+    const parent = { ...landed(1), body: 'Closes #11' };
+    const linked = issue(11, { created_at: scenario.created });
+    const env = makeEnv({
+      prs: [parent], issues: [linked],
+      overrides: {
+        events: ({ issue_number, per_page }) => {
+          assert.equal(issue_number, 11);
+          assert.equal(per_page, 100);
+          if (scenario.historyError) throw new Error('incomplete history');
+          return scenario.reopened ? [{ event: 'reopened', created_at: scenario.reopened }] : [];
+        },
+        getPR: (args, original) => scenario.freshBase ? landed(args.pull_number, scenario.freshBase) : original(args),
+      },
+    });
+    await env.run({ eventName: 'pull_request', payload: { action: 'closed', pull_request: parent } });
+    assert.equal(env.args('getPR')[0]?.pull_number, 1);
+    assert.equal(linked.state, scenario.closes ? 'closed' : 'open', JSON.stringify(scenario));
+  }
 });
 
 test('GA6.1 every integrated parent must be verified in the configured base by an individual read', async () => {

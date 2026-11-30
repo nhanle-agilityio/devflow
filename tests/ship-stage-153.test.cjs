@@ -62,3 +62,14 @@ test('M5.8 gives Ship both CLI commands and a JSON payload with the exact review
   assert.doesNotMatch(ship, /\b(?:write the PR body with sections|fill every section from the data|rewrite its title and body from the data)\b/i);
   assert.doesNotMatch(ship, /\bBody as described\b|\bgit push -u\b/);
 });
+
+test('GA6 reshipping an existing branch keeps every recorded integrated parent until its landing is verified', async () => {
+  const { rep, calls } = await run({ ...BASE, issues: [7] }, { labels: ['risk:low'] });
+  assert.equal(rep[0].status, 'pr', rep[0].reason);
+  const ship = prompt(calls, 'ship #7');
+  assert.equal(shipPayload(ship).stackLine, '', 'a standalone run has no newly selected parents');
+  assert.match(ship, /read its current body.*before rendering/i);
+  assert.match(ship, /keep every recorded parent/i);
+  assert.match(ship, /read each parent PR individually/i);
+  assert.match(ship, /only drop the integrated stack line .*every recorded parent.*merged_at.*configured base/i);
+});

@@ -75,7 +75,7 @@ function makeEnv({
   const rest = {
     pulls: {
       list: rec('pulls.list', (a) => ({
-        data: prs.filter((p) => (!a.base || p.base.ref === a.base) && (!a.state || a.state === 'open')),
+        data: prs.filter((p) => (!a.base || p.base.ref === a.base) && (!a.state || p.state === a.state)),
       })),
       get: rec('pulls.get', (a) => ({ data: prs.find((p) => p.number === a.pull_number) })),
       update: rec('pulls.update', (a) => {
@@ -83,7 +83,10 @@ function makeEnv({
         return { data: {} };
       }),
       updateBranch: rec('pulls.updateBranch'),
-      merge: rec('pulls.merge', () => ({ data: { merged: true } })),
+      merge: rec('pulls.merge', ({ pull_number }) => {
+        prs.find((p) => p.number === pull_number).state = 'closed';
+        return { data: { merged: true } };
+      }),
       listFiles: rec('pulls.listFiles', (a) => ({ data: files[a.pull_number] || [{ filename: 'src/app.js' }] })),
     },
     repos: {
@@ -172,7 +175,8 @@ function makeEnv({
   const context = { repo: { owner: 'o', repo: 'r' }, payload: {} };
   const names = (n) => calls.filter(([c]) => c === n);
   const decisions = () => (summary.rows || []).slice(1).map(([pr, action, reason]) => ({ pr, action, reason }));
-  return { github, core, context, calls, queries, names, summary, messages, decisions, comments };
+  const runGit = rec('pushDelete');
+  return { github, core, context, calls, queries, names, summary, messages, decisions, comments, runGit };
 }
 
 const green = (n) => ({
@@ -180,12 +184,12 @@ const green = (n) => ({
 });
 
 async function run(env, config) {
-  await gate({ github: env.github, context: env.context, core: env.core, config });
+  await gate({ github: env.github, context: env.context, core: env.core, runGit: env.runGit, config });
   assert.equal(env.messages.failed, null);
 }
 
 const MUTATIONS = [
-  'pulls.update', 'pulls.updateBranch', 'pulls.merge', 'addLabels', 'removeLabel', 'createComment', 'deleteRef',
+  'pulls.update', 'pulls.updateBranch', 'pulls.merge', 'addLabels', 'removeLabel', 'createComment', 'deleteRef', 'pushDelete',
 ];
 const mutated = (env) => env.calls.filter(([c]) => MUTATIONS.includes(c));
 
@@ -323,9 +327,11 @@ test('all green: merge, retarget children, delete head branch', async () => {
   assert.equal(merge.sha, 'sha1');
   const upd = env.names('pulls.update')[0][1];
   assert.deepEqual([upd.pull_number, upd.base], [2, 'main']);
-  assert.equal(env.names('deleteRef')[0][1].ref, 'heads/feat/1');
+  assert.deepEqual(env.names('pushDelete')[0][1].slice(-3),
+    ['--force-with-lease=refs/heads/feat/1:sha1', 'origin', ':refs/heads/feat/1']);
+  assert.deepEqual(env.names('deleteRef'), []);
   const order = env.calls.map(([c]) => c);
-  assert.ok(order.indexOf('pulls.update') < order.indexOf('deleteRef'));
+  assert.ok(order.indexOf('pulls.update') < order.indexOf('pushDelete'));
 });
 
 test('real merge: commit trailer and one gate-merged comment', async () => {
@@ -340,10 +346,10 @@ test('real merge: commit trailer and one gate-merged comment', async () => {
   assert.ok(posted[0][1].body.startsWith(gate.GATE_MERGED_MARKER));
 });
 
-test('gate-merged comment is posted before cleanup, even when deleteRef fails', async () => {
+test('gate-merged comment is posted before cleanup, even when branch deletion fails', async () => {
   const env = makeEnv({ prs: [makePr(1)], ...green(1) });
-  env.github.rest.git.deleteRef = async (a) => {
-    env.calls.push(['deleteRef', a]);
+  env.runGit = async (args) => {
+    env.calls.push(['pushDelete', args]);
     throw new Error('Reference does not exist');
   };
   await run(env, CONFIG({ method: 'rebase' }));
@@ -352,7 +358,7 @@ test('gate-merged comment is posted before cleanup, even when deleteRef fails', 
   assert.ok(posted[0][1].body.startsWith(gate.GATE_MERGED_MARKER));
   const order = env.calls.map(([c]) => c);
   assert.ok(order.indexOf('pulls.merge') < order.indexOf('createComment'));
-  assert.ok(order.indexOf('createComment') < order.indexOf('deleteRef'));
+  assert.ok(order.indexOf('createComment') < order.indexOf('pushDelete'));
 });
 
 test('rebase merge: no commit title or message', async () => {
@@ -375,6 +381,7 @@ test('fork head branch is not deleted', async () => {
   await run(env, CONFIG());
   assert.equal(env.names('pulls.merge').length, 1);
   assert.equal(env.names('deleteRef').length, 0);
+  assert.equal(env.names('pushDelete').length, 0);
 });
 
 test('dryRun all green: no mutations, "would merge"', async () => {

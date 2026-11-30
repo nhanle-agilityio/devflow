@@ -62,6 +62,7 @@ function client({ prs = [], issues = {}, green = [], deny = [] } = {}) {
     },
     issues: {
       get: rec('issues.get', ({ issue_number }) => ({ data: issues[issue_number] || makeIssue(issue_number) })),
+      listEvents: rec('issues.listEvents', () => ({ data: [] })),
       listForRepo: rec('issues.listForRepo', ({ state = 'open' }) => ({
         data: Object.values(issues).filter((issue) => state === 'all' || issue.state === state),
       })),
@@ -152,6 +153,9 @@ test('K2 gate workflows grant checks and statuses read and pass the workflow tok
     assert.match(text, /getOctokit\(process\.env\.[A-Z_]+\)/, `${file}: builds the read client`);
     assert.match(text, /gate\(\{[^}]*\breader\b[^}]*\}\)/, `${file}: passes reader to the gate`);
     assert.match(text, /github-token:\s*\$\{\{\s*secrets\.DEVFLOW_GATE_TOKEN\s*\}\}/, `${file}: writes keep the PAT`);
+    assert.match(text, /env:\n\s*GATE_TOKEN: \$\{\{ secrets\.DEVFLOW_GATE_TOKEN \}\}\n\s*DEVFLOW_CHECKS_TOKEN:/,
+      `${file}: leased Git deletion uses the same PAT`);
+    assert.match(text, /persist-credentials: false/, `${file}: the workspace checkout does not persist the read token`);
   }
 });
 
@@ -161,14 +165,17 @@ function postMerge({ base = 'develop', defaultBranch = 'main', baseBranch = 'dev
     11: makeIssue(11, 'Epic: #10'),
     12: makeIssue(12, 'Epic: #10\n\nDepends on #11\n\n## Open questions\n\nNone'),
   };
-  const pat = client({ issues });
+  const merged = makePr(20, base, {
+    state: 'closed', merged: true, merged_at: '2026-01-01T00:00:00Z', body: 'Closes #11', head: branch('feat/11-x'),
+  });
+  const pat = client({ issues, prs: [merged] });
   const core = makeCore();
   const context = {
     repo: { owner: 'o', repo: 'r' }, eventName: 'pull_request',
     payload: {
       action: 'closed',
       repository: { default_branch: defaultBranch },
-      pull_request: makePr(20, base, { state: 'closed', merged: true, body: 'Closes #11', head: branch('feat/11-x') }),
+      pull_request: merged,
     },
   };
   return { pat, core, context, issues, cfg: config(baseBranch) };
