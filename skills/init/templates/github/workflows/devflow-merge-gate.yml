@@ -5,10 +5,9 @@ name: Devflow Merge Gate
 # Controlled by `mergeGate` in .claude/devflow.json (enabled, dryRun, requiredChecks, method).
 #
 # MUST live on the repository DEFAULT branch: `workflow_run`, `status` and `schedule` triggers only run from there.
-# Secret DEVFLOW_GATE_TOKEN = fine-grained PAT, scoped to this repository only, with Contents: read/write
-# and Pull requests: read/write. A PAT is needed because pushes and merges made with GITHUB_TOKEN do not
-# trigger other workflows (CI would never re-run after update-branch or a merge).
-# Also grant Issues: read/write for labels, comments and issue closure.
+# DEVFLOW_GATE_TOKEN requires a fine-grained PAT scoped to this repository with Contents: read/write,
+# Pull requests: read/write and Issues: read/write, even with auto-ready off. Actions write stays disabled.
+# The PAT triggers CI on branch writes. The workflow's GITHUB_TOKEN reads check runs and commit statuses.
 # Human merges ready eligible dependents and retarget stacked devflow PRs. The PAT needs no new permissions.
 # /devflow:init fills the workflow_run list below.
 # Installed by the devflow plugin.
@@ -60,7 +59,7 @@ jobs:
           GATE_TOKEN: ${{ secrets.DEVFLOW_GATE_TOKEN }}
         run: |
           if [ -z "$GATE_TOKEN" ]; then
-            echo "::error::Secret DEVFLOW_GATE_TOKEN is not set. Create a fine-grained PAT (this repo only, Contents RW + Pull requests RW, plus Issues RW for labels, comments and issue closure; no Checks or Commit statuses permission, the gate reads those with the workflow token) and add it as a repository secret."
+            echo "::error::Secret DEVFLOW_GATE_TOKEN is not set. Create a fine-grained PAT (this repo only, Contents RW + Pull requests RW + Issues RW, even with auto-ready off. Actions write stays disabled. The workflow GITHUB_TOKEN reads check runs and commit statuses) and add it as a repository secret."
             exit 1
           fi
 

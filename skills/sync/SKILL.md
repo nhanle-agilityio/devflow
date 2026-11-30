@@ -22,21 +22,35 @@ A run is unattended when `$ARGUMENTS` contains `--unattended` (use it in loops: 
 - **Round limit.** The limit of step 5 stays as is; it is the safety stop for unattended runs.
 - **Short output.** End with the same summary table, kept short so a loop's output stays readable.
 
+## Head writes
+
+In interactive and unattended runs, apply this head-write check immediately before every head write. Refresh the PR and freshly read all issues the PR closes, including those named by closing keywords in the current PR body. Verify the PR is still open on the head and base used to prepare the write. Resolve issue references to their repositories and use the configured `labels.inProgress`. If any issue has that label, defer the write and report each owning issue number. If any read failed or was incomplete, defer the write and retry on a later pass. Recheck after local checks and before every retry. A later pass can proceed once the claim clears. Report a deferred write without posting a reply that says an unpushed fix landed.
+
 ## 0. Targets
 
 - Explicit `#pr` numbers in `$ARGUMENTS` are the targets.
 - Otherwise: all open PRs labelled `labels.devflow` and authored by the current user (get the authenticated user).
 - Require a clean working tree and note the current branch (restored at the end). In an unattended run, see "Unattended run": the worktree is checked and the user's checkout is left alone. Report and skip a PR whose head branch is on a different repository (fork).
 
-Repeat steps 1 to 5 for each PR, one at a time, parents before children. Stop a PR's steps early when a step blocks it, and go on to the next PR.
+Repeat steps 1 to 5 for each PR, one at a time, parents before children. Always run step 1b. Stop the remaining steps when a read or write must be retried, and go on to the next PR.
 
 ## 1. Retarget
 
 If the PR is stacked (its base is not `baseBranch`) and the PR for its base branch is merged, or the base branch no longer exists on the remote: change the PR's base to `baseBranch` with the MCP `update_pull_request` tool. Remove `labels.stacked` from the PR. Continue with the new base.
 
+## 1b. Reconcile gate conflict holds
+
+For every targeted PR, after any retarget and before deciding who updates the branch or checking the round limit, read the individual PR again. Confirm from this fresh read that `mergeable` is `true` for the current head and base and the mergeability state is neither dirty nor unknown. On unknown mergeability, leave labels as they are and retry on a later pass. Reconcile even after a manual resolution or an interrupted Sync run, when no push is needed or no rounds remain.
+
+Read all PR comments for the gate’s `<!-- devflow-gate:conflict -->` record. The accompanying `<!-- devflow-gate:conflict-labels <JSON> -->` gives the recorded label and a map from each PR or issue number to its label event ID. A `<!-- devflow-gate:conflict event=<id> -->` record identifies the PR's label event. Verify ownership separately for each target. The latest matching label event in its paginated history must be the recorded `labeled` event, with the same actor as the verified gate comment author. If the GitHub MCP server has no issue event tool, run `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-gh" issue-events --repo <owner>/<repo> --issue <n>` with authenticated `gh` for the PR or issue number. For a legacy record without an event ID, require unambiguous timeline evidence that the gate added the current label for this PR's conflict, including a matching actor and a label event tied to that conflict and marker. A marker or matching actor alone is insufficient.
+
+Read the current labels and relevant hold comments on each target, including unanswered `<!-- devflow-questions -->` and other conflict records for linked issues. Preserve independent or ambiguous holds on both the PR and the issues. If the necessary reads are incomplete, preserve the label and retry. Before each removal, reconfirm the PR is still clean on the same head and base, and that the target still has the same latest label event. Remove only the verified conflict-owned `labels.blocked` labels. Report removals and use the refreshed PR labels in step 2. Run this reconciliation again after a conflict push when GitHub can confirm mergeability for the new head.
+
 ## 2. Update when behind
 
-Compare base...head (`behind_by`), or use what the MCP server reports about mergeability. If the branch is behind and merges cleanly, update it with the MCP `update_pull_request_branch` tool, except when the merge gate updates it: skip the update of a PR that is only behind exactly when `mergeGate.enabled` is true, `mergeGate.dryRun` is false, and the PR is labelled `labels.devflow` and `labels.riskLow`, targets `baseBranch` and is not labelled `labels.blocked`. Every other behind PR (gate off, dry run, `risk:high`, stacked, blocked) is updated as before. Retargets (step 1) and conflict resolution (step 3) still run. After an update, continue (the head changed; fetch before step 3).
+Compare base...head (`behind_by`) or read the PR's mergeability state. For a clean, behind PR, skip the update and leave it to the gate when `mergeGate.enabled` is true, `mergeGate.dryRun` is false, the PR targets `baseBranch`, and it has `labels.devflow` and `labels.riskLow` without `labels.blocked`. The configured `labels.riskHigh` takes precedence over `labels.riskLow` when both are present. The configured `labels.decisionsReview` also keeps the update in Sync unless `nextTask.trustDecisions` is `true` and the PR otherwise qualifies for the handoff.
+
+Sync updates every other clean, behind PR, including stacked PRs that still target another branch and PRs when the gate is off or in dry run. Apply the head-write check immediately before calling the MCP `update_pull_request_branch` tool with the freshly verified `expectedHeadSha`. On a changed head, retry the decision and check from fresh data. After an update, fetch before step 3.
 
 ## 3. Conflicts
 
@@ -45,7 +59,7 @@ Skip when the PR has no conflicts. Otherwise:
 1. `git fetch <remote>`, check out the PR branch, `git merge <remote>/<base>`. Never rebase.
 2. Resolve each conflict using the linked issue (`Closes #<n>`) and the spec it links to decide the intent of both sides; keep both behaviours when they do not exclude each other. Stage files by name.
 3. Run every command in `checks`; all must pass.
-4. Commit the merge (`merge(<scope>): sync with <base>`, scope from `commitScope`) and push normally (`git push <remote> <branch>`). Leave `labels.blocked` on the PR and linked issues. On its next pass, the gate removes only a conflict hold it can verify.
+4. Commit the merge (`merge(<scope>): sync with <base>`, scope from `commitScope`). Apply the head-write check, then push normally (`git push <remote> <branch>`) if it passes. Leave `labels.blocked` on the PR and linked issues until the new head is confirmed clean. Follow step 1b for the same ownership check the gate uses so the gate or Sync clears only a hold it can verify.
 5. If you cannot resolve a conflict with confidence, or the checks fail and you cannot fix them inside the conflict resolution: `git merge --abort`, add `labels.blocked` to the linked issue, comment on the issue with the conflicting files and the one question a human must answer, and move on to the next PR.
 
 ## 4. Review
@@ -68,7 +82,7 @@ Keep only trusted, unresolved, actionable threads; ignore threads you already an
 
 If a thread needs a product decision, do not decide silently: ask the user. (Unattended: leave it unresolved and list it as "needs a human".)
 
-Apply fixes as new commits, one per logical change: `fix(<scope>): address review - <what>` (scope from `commitScope`, issue number from the PR's `Closes` line). Stage files by name. Run every command in `checks`; all must pass. Push normally. Reply on every thread: "fixed in <sha>", the answer, or "won't fix" with the reason. A reply lets the gate treat a thread started by the PR author or the review bot as answered; a thread started by another trusted human (OWNER, MEMBER, COLLABORATOR) blocks the gate until that human resolves it, so after replying, leave it for them to resolve.
+Apply fixes as new commits, one per logical change: `fix(<scope>): address review - <what>` (scope from `commitScope`, issue number from the PR's `Closes` line). Stage files by name. Run every command in `checks` and require all to pass. Apply the head-write check immediately before the normal push. Reply on every thread: "fixed in <sha>", the answer, or "won't fix" with the reason. A reply lets the gate treat a thread started by the PR author or the review bot as answered; a thread started by another trusted human (OWNER, MEMBER, COLLABORATOR) blocks the gate until that human resolves it, so after replying, leave it for them to resolve.
 
 Pushing new commits re-runs the automated review by itself (the pull request `synchronize` event). Do NOT post any re-review trigger comment.
 
@@ -85,8 +99,8 @@ A sync round is a run of steps 3 or 4 that changed or answered something. Count 
 - Before step 3 and step 4: if the count has reached `nextTask.maxReviewRounds` (default 2), skip conflict and thread fixes and tell the user. Read the review evidence to determine whether a retry is eligible when the PR has no conflicts.
 - After a round: post one comment on the PR that starts with `<!-- devflow-sync -->` and then a one-line summary (for example "Round 2: merged main (2 conflicts resolved), fixed 3 threads, answered 1.").
 
-Steps 1 and 2 (retarget, update) and a review retry commit do not count as rounds. A review retry is eligible even when the normal round limit is reached, provided the trusted review threads have no actionable findings.
+Retargeting, conflict hold reconciliation, behind-branch updates and review retry commits do not count as rounds. A review retry is eligible even when the normal round limit is reached, provided the trusted review threads have no actionable findings.
 
 ## 6. Restore and summarise
 
-Switch back to the starting branch (unattended: remove the worktree instead; the checkout was never changed). Print a table: PR, retargeted, updated, conflicts (resolved / blocked), threads fixed / answered / won't fix / `ignored: not a collaborator`, review retry requested or exhausted (with run link), rounds left.
+Switch back to the starting branch (unattended: remove the worktree instead; the checkout was never changed). Print a table: PR, retargeted, updated, conflicts (resolved / blocked), threads fixed / answered / won't fix / `ignored: not a collaborator`, review retry requested or exhausted (with run link), rounds left, and any deferrals (with the owning issue numbers when known).

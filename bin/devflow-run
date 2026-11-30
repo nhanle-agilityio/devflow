@@ -3,6 +3,7 @@
 // devflow-run: deterministic steps for the next-task engine. Node, no dependencies.
 // Usage: devflow-run check [--config .claude/devflow.json] [--only <position,...>]
 //        devflow-run branch --issue <n> --name <branch> --from <ref> [--parents <ref,...>] [--remote origin]
+//        devflow-run branch --locate --issue <n> --name <branch> --from <ref> [--prefix <prefix>]
 //        devflow-run restore --to <branch>
 //        devflow-run commit < payload.json   (paths may be absolute under the repository root; optional testLock
 //                                             names a lock held during the red check)
@@ -171,8 +172,24 @@ function commitFor(ref) {
   return result.status === 0 ? result.stdout.trim() : null;
 }
 
+function locateBranchWorktree(ref) {
+  const entries = git('worktree', 'list', '--porcelain', '-z').split('\0\0');
+  const holders = entries.map((entry) => entry.split('\0')).filter((fields) => fields.includes(`branch ${ref}`));
+  if (!holders.length) return null;
+  const [holder] = holders;
+  const directory = holder[0].slice('worktree '.length);
+  if (holders.length !== 1 || !holder[0].startsWith('worktree ') || holder.some((field) => /^prunable\b/.test(field))) {
+    throw new Error(`Cannot verify the worktree holding ${ref}`);
+  }
+  const current = gitResult('-C', directory, 'symbolic-ref', 'HEAD');
+  if (current.status !== 0 || current.stdout.trimEnd() !== ref) {
+    throw new Error(`Cannot verify the worktree holding ${ref} at ${directory}`);
+  }
+  return directory;
+}
+
 function runBranch(args) {
-  const options = optionsFor(args, ['issue', 'name', 'from', 'parents', 'remote', 'prefix'], ['require-existing']);
+  const options = optionsFor(args, ['issue', 'name', 'from', 'parents', 'remote', 'prefix'], ['require-existing', 'locate']);
   const protectedName = protectedMatcher(readConfig(CONFIG_PATH));
   const issue = options.issue;
   if (!/^[1-9]\d*$/.test(issue ?? '')) throw new Error('Expected a positive issue number');
@@ -188,7 +205,7 @@ function runBranch(args) {
   const parents = options.parents === undefined ? [] : options.parents.split(',').map((parent) => checkRefName(parent));
   const prefix = options.prefix ?? (/^[^/]+\//.test(branch) ? `${branch.split('/')[0]}/${issue}-` : '');
   if (prefix) checkRefName(`${prefix}probe`);
-  if (dirtyFiles().length) throw new Error('The working tree has uncommitted changes');
+  if (!options.locate && dirtyFiles().length) throw new Error('The working tree has uncommitted changes');
 
   // Use an explicit fetch destination so a custom fetch refspec cannot write a local branch.
   git('remote', 'get-url', remote);
@@ -229,6 +246,8 @@ function runBranch(args) {
       tracking = commitFor(remoteRef(branch));
     }
   }
+
+  if (options.locate) return { ok: true, branch, worktree: locateBranchWorktree(localRef(branch)) };
 
   const action = local || tracking ? 'resumed' : 'created';
   let remoteAhead = false;
