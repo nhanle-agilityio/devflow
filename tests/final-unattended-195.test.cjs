@@ -102,9 +102,12 @@ test('U5 a ready child resumes its open PR', () => {
   assert.deepEqual(result.dispatch, [{ issues: [7] }]);
 });
 
-test('U6 only a merge into the configured base closes the child', () => {
-  const merged = (number, base) => ({ number, state: 'closed', merged: true, base });
-  const result = planTick(input([child(7, merged(17, 'develop')), child(8, merged(18, 'main'))], { baseBranch: 'develop' }));
+test('U6 only a verified merge into the configured base closes the child', () => {
+  const mergedChild = (issue, number, base) => ({
+    ...child(issue, { number, state: 'closed', merged: true, mergedAt: now, base }),
+    reopenedAt: null,
+  });
+  const result = planTick(input([mergedChild(7, 17, 'develop'), mergedChild(8, 18, 'main')], { baseBranch: 'develop' }));
   assert.deepEqual(result.close, [7], 'close the child merged into develop only');
   assert.ok(!result.dispatch.some((lane) => lane.issues.includes(7)), 'a merged child cannot be dispatched');
 });
