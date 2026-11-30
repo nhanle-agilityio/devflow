@@ -72,15 +72,21 @@ Apply fixes as new commits, one per logical change: `fix(<scope>): address revie
 
 Pushing new commits re-runs the automated review by itself (the pull request `synchronize` event). Do NOT post any re-review trigger comment.
 
+**Retry a review without a verdict.** With `review.github` on, after normal Sync work, request a fresh review only for the current `devflow/review` failure `No verdict (retryable)`. Skip when steps 2–4 already updated or pushed the head, there are actionable findings, or a linked issue has an active implementation (`labels.inProgress`). Read the PR and its status (`pull_request_read` methods `get` and `get_status`). Fetch and check out the existing same-repository PR branch in the Sync checkout, using the configured GitHub remote. Proceed only on a clean checkout of a branch eligible for a normal guarded push, outside the base branch and every `protectedBranches` pattern. Re-read the PR and status immediately before invoking the retry. Pass `{repository, initial, current, hasFindings, pushedCode}` to `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-review" retry`. Use `<owner>/<repo>` for `repository` and the two snapshots as `{pr, status}` with the PR details and combined commit status (including its SHA and the original status IDs or timestamps).
+
+- `pushed`: the helper verified the remote head and pushed a marked empty commit using `devflow-run push`. Record the returned commit SHA and review run link in the summary.
+- `exhausted`: report the run link and leave the issue in review. The trailer in the pushed commit counts against the same PR and base while the code tree stays the same, including on later empty commits.
+- `skip` or unreadable evidence: continue without a push. A pending review or actual findings use the existing review flow. Report a push error with the run link and leave the issue in review. A later tick can reuse a local marked commit left by a failed push if the remote head still matches. The retry uses ordinary branch push permissions.
+
 ## 5. Round limit
 
 A sync round is a run of steps 3 or 4 that changed or answered something. Count prior rounds on the PR by the hidden marker comment `<!-- devflow-sync -->`.
 
-- Before step 3 and step 4: if the count has reached `nextTask.maxReviewRounds` (default 2), do nothing more on this PR and tell the user instead.
+- Before step 3 and step 4: if the count has reached `nextTask.maxReviewRounds` (default 2), skip conflict and thread fixes and tell the user. Read the review evidence to determine whether a retry is eligible when the PR has no conflicts.
 - After a round: post one comment on the PR that starts with `<!-- devflow-sync -->` and then a one-line summary (for example "Round 2: merged main (2 conflicts resolved), fixed 3 threads, answered 1.").
 
-Steps 1 and 2 (retarget, update) do not count as rounds.
+Steps 1 and 2 (retarget, update) and a review retry commit do not count as rounds. A review retry is eligible even when the normal round limit is reached, provided the trusted review threads have no actionable findings.
 
 ## 6. Restore and summarise
 
-Switch back to the starting branch (unattended: remove the worktree instead; the checkout was never changed). Print a table: PR, retargeted, updated, conflicts (resolved / blocked), threads fixed / answered / won't fix / `ignored: not a collaborator`, rounds left.
+Switch back to the starting branch (unattended: remove the worktree instead; the checkout was never changed). Print a table: PR, retargeted, updated, conflicts (resolved / blocked), threads fixed / answered / won't fix / `ignored: not a collaborator`, review retry requested or exhausted (with run link), rounds left.

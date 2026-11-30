@@ -1,23 +1,22 @@
 name: Claude Code Review
 
 # Reviews a PR and publishes the result as the commit status `devflow/review` (success / failure),
-# which the devflow merge gate reads. Runs on open, ready, reopen and every push.
+# which the devflow merge gate reads. Runs on open, ready, reopen, push and base retarget.
 # A push that only merges the base branch cleanly (done by GitHub's update-branch) carries the previous
 # result over instead of paying for a new review.
-# To review again by hand, comment "review again" mentioning the Claude app handle (see claude.yml).
-# Installed by the devflow plugin. Needs the CLAUDE_CODE_OAUTH_TOKEN repository secret.
+# Uses the Claude GitHub App on the target repository and its CLAUDE_CODE_OAUTH_TOKEN secret.
 
 on:
   pull_request:
-    types: [opened, synchronize, ready_for_review, reopened]
+    types: [opened, synchronize, ready_for_review, reopened, edited]
 
 concurrency:
-  group: devflow-review-${{ github.event.pull_request.number }}
+  group: devflow-review-${{ github.event.action == 'edited' && github.event.changes.base.ref.from == null && 'ignored-' || '' }}${{ (github.event.action != 'edited' || github.event.changes.base.ref.from != null) && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   review:
-    if: github.event.pull_request.draft == false
+    if: github.event.pull_request.draft == false && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -63,89 +62,96 @@ jobs:
               await core.summary.addRaw('devflow review is off (review.github is not true)', true).write();
             }
 
-      - name: Checkout repository
+      - name: Set devflow/review to pending
+        id: pending
         if: steps.flag.outputs.enabled == 'true'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { createHash } = require('node:crypto');
+            const pr = context.payload.pull_request;
+            const { data: live } = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number });
+            if (live.state !== 'open' || live.draft || live.head.sha !== pr.head.sha || live.base.ref !== pr.base.ref) return;
+
+            // GitHub stores the status on the head SHA. Hash the base ref to fit the 140-character description limit.
+            const baseKey = createHash('sha256').update(pr.base.ref).digest('hex');
+            const binding = `[#${pr.number}:${baseKey}]`;
+            const runAttempt = process.env.GITHUB_RUN_ATTEMPT;
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}/attempts/${runAttempt}`;
+            await github.rest.repos.createCommitStatus({
+              ...context.repo, sha: pr.head.sha, context: 'devflow/review', state: 'pending',
+              description: `Review in progress ${binding}`, target_url: runUrl,
+            });
+            const identity = { pr: pr.number, sha: pr.head.sha, base: pr.base.ref, runId: String(context.runId), runAttempt };
+            core.setOutput('identity1', JSON.stringify({ ...identity, attempt: 1 }));
+            core.setOutput('identity2', JSON.stringify({ ...identity, attempt: 2 }));
+            core.setOutput('binding', binding);
+            core.setOutput('run_url', runUrl);
+            core.setOutput('active', 'true');
+
+      - name: Checkout repository
+        if: steps.flag.outputs.enabled == 'true' && steps.pending.outputs.active == 'true'
         uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
-      - name: Set devflow/review to pending
-        if: steps.flag.outputs.enabled == 'true'
-        uses: actions/github-script@v9
-        with:
-          script: |
-            await github.rest.repos.createCommitStatus({
-              ...context.repo,
-              sha: context.payload.pull_request.head.sha,
-              state: 'pending',
-              context: 'devflow/review',
-              description: 'Review in progress',
-              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-            });
-
       - name: Carry over the previous result when only the base was merged
         id: carry
-        if: steps.flag.outputs.enabled == 'true'
+        if: steps.flag.outputs.enabled == 'true' && steps.pending.outputs.active == 'true' && github.event.action == 'synchronize'
         uses: actions/github-script@v9
+        env:
+          REVIEW_BINDING: ${{ steps.pending.outputs.binding }}
+          REVIEW_RUN_URL: ${{ steps.pending.outputs.run_url }}
         with:
           script: |
-            const pr = context.payload.pull_request;
-            const headSha = pr.head.sha;
-            const commits = await github.paginate(github.rest.pulls.listCommits, {
-              ...context.repo, pull_number: pr.number, per_page: 100,
-            });
-            // Oldest first. Walk back from the commit before the head.
-            const isBaseMerge = (c) =>
-              c.parents.length === 2 &&
-              (c.committer?.login === 'web-flow' || c.commit?.committer?.name === 'GitHub');
-            let previous = null;
-            let index = commits.length - 2;
-            for (; index >= 0 && commits.length - index <= 31; index--) {
-              const sha = commits[index].sha;
+            const { execFileSync } = require('node:child_process');
+            const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
+            const { pull_request: pr, before } = context.payload;
+            const head = pr.head.sha;
+            const baseTip = pr.base.sha;
+            const { REVIEW_BINDING: binding, REVIEW_RUN_URL: runUrl } = process.env;
+            try {
+              // The live PR commit list may already point to a different head.
+              const { data: commit } = await github.rest.repos.getCommit({ ...context.repo, ref: head });
+              if (commit.sha !== head || commit.parents.length !== 2) return;
+              const [first, second] = commit.parents.map((parent) => parent.sha);
+              if (first !== before || second !== baseTip || first === second) return;
               const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
-                ...context.repo, ref: sha, per_page: 100,
+                ...context.repo, ref: first, per_page: 100,
               });
-              // Newest first: the first devflow/review entry is the latest one for this commit.
-              const latest = statuses.find((s) => s.context === 'devflow/review' && s.state !== 'pending');
-              if (latest && ['success', 'failure'].includes(latest.state) &&
-                  latest.creator?.login === 'github-actions[bot]') {
-                previous = { sha, state: latest.state, description: latest.description || '' };
-                break;
-              }
-              // A status-less commit in between is fine only if it is itself a base merge.
-              if (!isBaseMerge(commits[index])) break;
-            }
-            // Only a real review verdict is carried over: a pass, or findings ("N critical, M warning").
-            // A failure without a verdict (e.g. "No verdict ...") is an infrastructure problem: review again.
-            const findings = previous && /\d+ critical, \d+ warning/.exec(previous.description);
-            const verdict = previous && (previous.state === 'success' || findings);
-            // A change to this workflow in the merged commits also needs a fresh review.
-            let workflowChanged = false;
-            if (verdict) {
-              const cmp = await github.rest.repos.compareCommitsWithBasehead({
-                ...context.repo, basehead: `${previous.sha}...${headSha}`,
+              const latest = statuses.find((s) => {
+                const boundPr = / \[#(\d+):[a-f0-9]{64}\]$/.exec(s.description || '')?.[1];
+                return s.context === 'devflow/review' && s.creator?.login === 'github-actions[bot]' &&
+                  (!boundPr || boundPr === String(pr.number));
               });
-              workflowChanged = (cmp.data.files || []).some((f) => f.filename === '.github/workflows/claude-code-review.yml');
-            }
-            let skip = false;
-            if (verdict && !workflowChanged && commits.slice(index + 1).every(isBaseMerge)) {
-              skip = true;
-              const what = previous.state === 'success' ? 'review passed' : findings[0];
-              await github.rest.repos.createCommitStatus({
-                ...context.repo,
-                sha: headSha,
-                state: previous.state,
-                context: 'devflow/review',
-                description: `Carried over from ${previous.sha.slice(0, 7)} (${what}): only base merges since`,
-                target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-              });
-            }
-            core.setOutput('skip', String(skip));
+              if (latest?.state !== 'success' || !latest.description?.endsWith(` ${binding}`)) return;
 
-      - name: Review the PR
-        if: steps.flag.outputs.enabled == 'true' && steps.carry.outputs.skip != 'true'
+              // Recompute the merge tree. Parent order alone cannot rule out conflicts or edits in the merge.
+              const unshallow = git('rev-parse', '--is-shallow-repository') === 'true' ? ['--unshallow'] : [];
+              git('fetch', '--no-tags', ...unshallow, 'origin', head);
+              if (git('merge-tree', '--write-tree', first, second) !== commit.commit.tree.sha) return;
+              if (git('diff', '--name-only', first, head, '--',
+                '.github/workflows/claude-code-review.yml', '.github/workflows/devflow-review.yml')) return;
+
+              const { data: live } = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number });
+              if (live.state !== 'open' || live.draft || live.head.sha !== head || live.base.ref !== pr.base.ref) return;
+              await github.rest.repos.createCommitStatus({
+                ...context.repo, sha: head, context: 'devflow/review', state: 'success',
+                description: `Carried pass from ${first.slice(0, 7)} ${binding}`, target_url: runUrl,
+              });
+              core.setOutput('skip', 'true');
+            } catch (error) {
+              core.warning(`Could not carry over review: ${error.message}`);
+            }
+
+      - name: Review the PR (attempt 1)
+        id: review1
+        if: steps.flag.outputs.enabled == 'true' && steps.pending.outputs.active == 'true' && steps.carry.outputs.skip != 'true'
+        continue-on-error: true
+        env:
+          DEVFLOW_MARKER_IDENTITY: ${{ steps.pending.outputs.identity1 }}
         uses: anthropics/claude-code-action@v1
-        with:
+        with: &review_inputs
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           prompt: |
             REPO: ${{ github.repository }}
@@ -175,7 +181,8 @@ jobs:
             Before commenting, read the existing review threads on this PR
             (`gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments`).
             Do not repeat a point that is already raised, fixed, or answered as "won't fix"; only
-            report new problems.
+            post new findings inline. Count any earlier findings that still apply to the current
+            diff and are unresolved in the verdict, including findings from the previous attempt.
 
             Use inline comments for specific lines. Only report real problems. Do not approve or
             request changes.
@@ -185,56 +192,93 @@ jobs:
             editing your previous one:
             `gh pr comment ${{ github.event.pull_request.number }} --edit-last --create-if-none --body "..."`
 
-            The summary comment must END with exactly one marker line, as its last line:
-            `<!-- devflow-verdict {"sha":"${{ github.event.pull_request.head.sha }}","verdict":"pass"|"changes","critical":<int>,"warning":<int>} -->`
-            verdict is "changes" when critical + warning > 0, otherwise "pass". The merge gate reads this
-            line, so update it on every run, also when you edit the previous summary.
+            The summary comment must end with exactly one line:
+            `<!-- devflow-verdict {JSON object} -->`
+            In the JSON object use these exact identity fields: ${{ env.DEVFLOW_MARKER_IDENTITY }}
+            Add "verdict" ("changes" when critical + warning > 0, otherwise "pass"), and the
+            non-negative integer fields "critical" and "warning". Replace the marker on every attempt.
           claude_args: |
             --model opus
             --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh issue view:*),Bash(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments:*)"
 
-      - name: Publish devflow/review status
-        if: always() && steps.flag.outputs.enabled == 'true' && steps.carry.outputs.skip != 'true'
+      - name: Read the first review verdict
+        id: verdict1
+        if: steps.flag.outputs.enabled == 'true' && steps.review1.outcome == 'success' && steps.review1.outputs.conclusion == 'success'
         uses: actions/github-script@v9
+        env:
+          REVIEW_IDENTITY: ${{ steps.pending.outputs.identity1 }}
+          REVIEW_BOT: ${{ vars.DEVFLOW_REVIEW_BOT || 'claude[bot]' }}
+        with:
+          script: &read_verdict |
+            const identity = JSON.parse(process.env.REVIEW_IDENTITY);
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                ...context.repo, issue_number: identity.pr, per_page: 100,
+              });
+              const own = comments.filter((c) => c.user?.type === 'Bot' && c.user.login === process.env.REVIEW_BOT);
+              own.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')) || b.id - a.id);
+              for (const comment of own) {
+                const line = (comment.body || '').trimEnd().split('\n').at(-1);
+                const match = /^<!-- devflow-verdict (.+) -->$/.exec(line);
+                if (!match) continue;
+                let verdict;
+                try {
+                  verdict = JSON.parse(match[1]);
+                } catch {
+                  continue;
+                }
+                if (!verdict || !Object.entries(identity).every(([key, value]) => verdict[key] === value)) continue;
+                const { critical, warning } = verdict;
+                if (![critical, warning].every((n) => Number.isSafeInteger(n) && n >= 0)) continue;
+                if (verdict.verdict !== (critical || warning ? 'changes' : 'pass')) continue;
+                core.setOutput('state', verdict.verdict === 'pass' ? 'success' : 'failure');
+                core.setOutput('description', verdict.verdict === 'pass' ? 'Review passed' : `${critical} critical, ${warning} warning`);
+                break;
+              }
+            } catch (error) {
+              core.warning(`Could not read review verdict: ${error.message}`);
+            }
+
+      - name: Review the PR (attempt 2)
+        id: review2
+        if: steps.flag.outputs.enabled == 'true' && steps.pending.outputs.active == 'true' && steps.carry.outputs.skip != 'true' && steps.verdict1.outputs.state == ''
+        continue-on-error: true
+        env:
+          DEVFLOW_MARKER_IDENTITY: ${{ steps.pending.outputs.identity2 }}
+        uses: anthropics/claude-code-action@v1
+        with: *review_inputs
+
+      - name: Read the second review verdict
+        id: verdict2
+        if: steps.flag.outputs.enabled == 'true' && steps.review2.outcome == 'success' && steps.review2.outputs.conclusion == 'success'
+        uses: actions/github-script@v9
+        env:
+          REVIEW_IDENTITY: ${{ steps.pending.outputs.identity2 }}
+          REVIEW_BOT: ${{ vars.DEVFLOW_REVIEW_BOT || 'claude[bot]' }}
+        with:
+          script: *read_verdict
+
+      - name: Publish verified devflow/review status
+        if: always() && !cancelled() && steps.flag.outputs.enabled == 'true' && steps.pending.outputs.active == 'true' && steps.carry.outputs.skip != 'true'
+        uses: actions/github-script@v9
+        env:
+          REVIEW_STATE: ${{ steps.verdict1.outputs.state || steps.verdict2.outputs.state }}
+          REVIEW_DESCRIPTION: ${{ steps.verdict1.outputs.description || steps.verdict2.outputs.description }}
+          REVIEW_BINDING: ${{ steps.pending.outputs.binding }}
+          REVIEW_RUN_URL: ${{ steps.pending.outputs.run_url }}
         with:
           script: |
             const pr = context.payload.pull_request;
-            const headSha = pr.head.sha;
-            const OPEN = '<!-- devflow-verdict ';
-            let state = 'failure';
-            let description = `No verdict for ${headSha.slice(0, 7)}`;
-            try {
-              const comments = await github.paginate(github.rest.issues.listComments, {
-                ...context.repo, issue_number: pr.number, per_page: 100,
-              });
-              const marked = comments.filter((c) => (c.body || '').includes(OPEN));
-              // Only the review bot's own comment counts; a person cannot set the verdict by pasting a marker.
-              const pool = marked.filter((c) => c.user?.type === 'Bot');
-              pool.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
-              const body = pool[0]?.body || '';
-              const start = body.lastIndexOf(OPEN);
-              const end = start < 0 ? -1 : body.indexOf(' -->', start);
-              if (end > start) {
-                const v = JSON.parse(body.slice(start + OPEN.length, end));
-                const critical = Number(v.critical) || 0;
-                const warning = Number(v.warning) || 0;
-                if (v.sha === headSha) {
-                  if (v.verdict === 'pass') {
-                    state = 'success';
-                    description = 'Review passed';
-                  } else if (v.verdict === 'changes') {
-                    description = `${critical} critical, ${warning} warning`;
-                  }
-                }
-              }
-            } catch (e) {
-              core.warning(`Could not read verdict: ${e.message}`);
+            const { data: live } = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number });
+            if (live.state !== 'open' || live.draft || live.head.sha !== pr.head.sha || live.base.ref !== pr.base.ref) {
+              core.setFailed('The PR changed before its review status could be published');
+              return;
             }
+            const { REVIEW_STATE: state, REVIEW_DESCRIPTION: description, REVIEW_BINDING: binding, REVIEW_RUN_URL: runUrl } = process.env;
+            const retryable = 'No verdict (retryable)';
             await github.rest.repos.createCommitStatus({
-              ...context.repo,
-              sha: headSha,
-              state,
-              context: 'devflow/review',
-              description: description.slice(0, 140),
-              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              ...context.repo, sha: pr.head.sha, context: 'devflow/review', state: state || 'failure',
+              description: `${description || retryable} ${binding}`, target_url: runUrl,
             });
+            // Doctor uses this step's success as evidence of a completed App-backed verdict.
+            if (!state) core.setFailed(retryable);

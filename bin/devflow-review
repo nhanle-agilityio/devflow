@@ -1,0 +1,138 @@
+#!/usr/bin/env node
+'use strict';
+// Doctor's App evidence check and Sync's review retry.
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+
+const PUBLISH_STEP = 'Publish verified devflow/review status';
+const SETUP_FAILURE = /Claude Code is not installed on this repository|failed to get GitHub App installation token|App token exchange failed: (?:401|403)\b|missing (?:the )?CLAUDE_CODE_OAUTH_TOKEN|Either ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN,[^\r\n]*is required/i;
+const RETRYABLE = 'No verdict (retryable)';
+const BINDING = / \[#(\d+):([a-f0-9]{64})\]$/;
+const baseKey = (ref) => createHash('sha256').update(ref).digest('hex');
+
+function isRunUrl(value, repository, origin) {
+  try {
+    const url = new URL(value);
+    const prefix = `/${repository.toLowerCase()}/actions/runs/`;
+    return url.protocol === 'https:' && (!origin || url.origin === origin) && !url.username && !url.password &&
+      url.pathname.toLowerCase().startsWith(prefix) && /^\d+(?:\/attempts\/\d+)?$/.test(url.pathname.slice(prefix.length));
+  } catch {
+    return false;
+  }
+}
+
+function reviewSetup({ repository, enabled, runs = [] }) {
+  if (enabled !== true) return { status: 'off' };
+  for (const run of runs) {
+    const runRepo = run.repository?.full_name;
+    if (run.status !== 'completed' || (runRepo && runRepo.toLowerCase() !== repository.toLowerCase()) ||
+        !isRunUrl(run.html_url, repository)) continue;
+    if (run.steps?.some(({ name, conclusion }) => name === PUBLISH_STEP && conclusion === 'success')) {
+      return { status: 'ok', url: run.html_url };
+    }
+    const failure = SETUP_FAILURE.exec(run.logs || '');
+    if (failure) return { status: 'fail', url: run.html_url, reason: failure[0] };
+  }
+  return { status: 'unknown' };
+}
+
+function currentFailure(repository, snapshot) {
+  const { pr, status } = snapshot || {};
+  if (pr?.state !== 'open' || pr.draft || !Number.isSafeInteger(pr.number) || pr.number < 1 ||
+      pr.head?.repo?.full_name?.toLowerCase() !== repository.toLowerCase() ||
+      pr.base?.repo?.full_name?.toLowerCase() !== repository.toLowerCase() ||
+      !pr.base.ref || !pr.head.ref || pr.head.ref === pr.base.ref ||
+      !/^[a-f0-9]{40}$/.test(pr.head.sha) || status?.sha !== pr.head.sha) return null;
+  const review = status.statuses?.find((entry) => {
+    if (entry.context !== 'devflow/review') return false;
+    // The combined status endpoint used by MCP may omit the creator.
+    if (entry.creator && entry.creator.login !== 'github-actions[bot]') return false;
+    const bound = BINDING.exec(entry.description || '');
+    return !bound || bound[1] === String(pr.number);
+  });
+  if (review?.state !== 'failure' || review.description !== `${RETRYABLE} [#${pr.number}:${baseKey(pr.base.ref)}]`) return null;
+  const origin = new URL(pr.html_url || 'https://github.com').origin;
+  return isRunUrl(review.target_url, repository, origin) ? review : null;
+}
+
+function retryReview({ repository, initial, current, hasFindings, pushedCode }, { hasRetry }) {
+  if (hasFindings || pushedCode) return { action: 'skip' };
+  const first = currentFailure(repository, initial);
+  const latest = currentFailure(repository, current);
+  if (!first || !latest || first.target_url !== latest.target_url) return { action: 'skip' };
+  // MCP's compact responses omit status IDs but preserve the timestamps and attempt URL.
+  const sameStatus = first.id !== undefined && latest.id !== undefined ? first.id === latest.id :
+    latest.updated_at && first.created_at === latest.created_at && first.updated_at === latest.updated_at;
+  if (!sameStatus) return { action: 'skip' };
+  const { pr } = current;
+  const before = initial.pr;
+  if (pr.number !== before.number || pr.head.sha !== before.head.sha || pr.head.ref !== before.head.ref ||
+      pr.base.ref !== before.base.ref || pr.base.sha !== before.base.sha) return { action: 'skip' };
+  const url = latest.target_url;
+  const trailer = `Devflow-Review-Retry: ${pr.number} ${baseKey(pr.base.ref)}`;
+  if (hasRetry(trailer, pr)) return { action: 'exhausted', url };
+  return { action: 'retry', branch: pr.head.ref, headSha: pr.head.sha, trailer, url };
+}
+
+const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
+
+function readCommit(ref) {
+  const data = git('show', '-s', '--format=%T%x00%P%x00%(trailers:key=Devflow-Review-Retry,only,unfold)', ref);
+  const [tree, parents, markers] = data.split('\0');
+  return { tree, parents: parents.split(' ').filter(Boolean), markers: markers.trim().split('\n') };
+}
+
+function hasGitRetry(trailer, pr) {
+  let commit = readCommit(pr.head.sha);
+  while (commit.parents.length) {
+    const parent = readCommit(commit.parents[0]);
+    if (commit.tree !== parent.tree) break;
+    if (commit.parents.length === 1 && commit.markers.includes(trailer)) return true;
+    commit = parent;
+  }
+  return false;
+}
+
+function pushRetry(input) {
+  const result = retryReview(input, { hasRetry: hasGitRetry });
+  if (result.action !== 'retry') return result;
+  const { branch, headSha, trailer, url } = result;
+  const config = JSON.parse(fs.readFileSync('.claude/devflow.json', 'utf8'));
+  const remote = config.github?.remote || 'origin';
+  const ref = `refs/heads/${branch}`;
+  if (config.review?.github !== true || branch === config.baseBranch ||
+      (config.protectedBranches || ['main', 'master', 'develop']).includes(branch) ||
+      git('symbolic-ref', '-q', 'HEAD') !== ref || git('status', '--porcelain')) return { action: 'skip' };
+  const remoteHead = () => git('ls-remote', '--heads', '--', remote, ref);
+  if (remoteHead() !== `${headSha}\t${ref}`) return { action: 'skip' };
+  const tree = readCommit(headSha).tree;
+  const isRetryCommit = (commit) => commit.tree === tree && commit.parents.length === 1 &&
+    commit.parents[0] === headSha && commit.markers.includes(trailer);
+  if (git('rev-parse', 'HEAD') === headSha) {
+    git('commit', '--allow-empty', '-m', 'chore(devflow): retry GitHub review', '-m', trailer);
+  }
+  // A failed push can be retried using the same local commit.
+  if (!isRetryCommit(readCommit('HEAD')) || remoteHead() !== `${headSha}\t${ref}`) return { action: 'skip' };
+  const sha = git('rev-parse', 'HEAD');
+  const pushed = execFileSync(process.execPath, [path.join(__dirname, 'devflow-run'),
+    'push', '--branch', branch, '--remote', remote], { encoding: 'utf8' });
+  if (!JSON.parse(pushed).pushed) throw new Error('The review retry push did not complete');
+  return { action: 'pushed', sha, url };
+}
+
+if (require.main === module) {
+  try {
+    const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+    const command = process.argv[2];
+    if (command !== 'doctor' && command !== 'retry') throw new Error('Usage: devflow-review doctor|retry < evidence.json');
+    const result = command === 'doctor' ? reviewSetup(input) : pushRetry(input);
+    console.log(JSON.stringify(result));
+  } catch (error) {
+    console.error(`devflow-review: ${error.message}`);
+    process.exitCode = 1;
+  }
+} else {
+  module.exports = { reviewSetup, retryReview };
+}

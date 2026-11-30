@@ -7,14 +7,15 @@ name: Claude Code Review
 
 on:
   pull_request:
-    types: [opened, synchronize, ready_for_review, reopened]
+    types: [opened, synchronize, ready_for_review, reopened, edited]
 
 concurrency:
-  group: devflow-review-${{ github.event.pull_request.number }}
+  group: devflow-review-${{ github.event.action == 'edited' && github.event.changes.base.ref.from == null && 'ignored-' || '' }}${{ (github.event.action != 'edited' || github.event.changes.base.ref.from != null) && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   review:
+    if: github.event.pull_request.draft == false && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     permissions:
       contents: read
       pull-requests: write
