@@ -103,7 +103,7 @@ With the default question policy, `decide` takes the recommended option and reco
 ## Merge gate
 
 - This optional GitHub Action merges at most one eligible `risk:low` PR per run. Start with `mergeGate.enabled` and `mergeGate.dryRun` both true, then review the summary before turning dry run off.
-- Install the workflow on the default branch, add `DEVFLOW_GATE_TOKEN`, enable merge commits, and match workflow triggers to the required checks. Review and mention workflows use `CLAUDE_CODE_OAUTH_TOKEN`. [Gate details](DESIGN.md#risk-and-the-merge-gate)
+- Install the workflow on the default branch, add `DEVFLOW_GATE_TOKEN` (Contents, Pull requests and Issues read/write; checks are read with the workflow token), enable merge commits, and match workflow triggers to the required checks. Review and mention workflows use `CLAUDE_CODE_OAUTH_TOKEN`. [Gate details](DESIGN.md#risk-and-the-merge-gate)
 - The gate merges a PR only when its linked issues' dependencies are closed and it is not stacked, so stacks merge bottom-up. It also needs a mergeable PR on the base branch, green required checks on the PR head, and clear review threads. An empty effective check list stops merges.
 - Behind PRs queue for an update (`deferred: waits for its turn`). The gate holds `decisions:review` for a human unless `nextTask.trustDecisions` is true.
 - The gate records `devflow-gate-merged` and clears `labels.inProgress`, `labels.review`, and `labels.blocked` from issues linked to its merges.
