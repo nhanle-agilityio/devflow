@@ -104,11 +104,12 @@ With the default question policy, `decide` takes the recommended option and reco
 
 - This optional GitHub Action merges at most one eligible `risk:low` PR per run. Start with `mergeGate.enabled` and `mergeGate.dryRun` both true, then review the summary before turning dry run off.
 - Install the workflow on the default branch, add `DEVFLOW_GATE_TOKEN` (Contents, Pull requests and Issues read/write; checks are read with the workflow token), enable merge commits, and match workflow triggers to the required checks. Review and mention workflows use `CLAUDE_CODE_OAUTH_TOKEN`. [Gate details](DESIGN.md#risk-and-the-merge-gate)
-- The gate merges a PR only when its linked issues' dependencies are closed and it is not stacked, so stacks merge bottom-up. It also needs a mergeable PR on the base branch, green required checks on the PR head, and clear review threads. An empty effective check list stops merges.
-- Behind PRs queue for an update (`deferred: waits for its turn`). The gate holds `decisions:review` for a human unless `nextTask.trustDecisions` is true.
-- The gate records `devflow-gate-merged` and clears `labels.inProgress`, `labels.review`, and `labels.blocked` from issues linked to its merges.
+- CI and status events wake the gate, and a scheduled pass checks the full queue every 15 minutes. Run `/devflow:init --upgrade` to install the schedule and update the reusable pin or copied gate.
+- The gate requires a mergeable PR on the configured base, green required checks on the current head, and clear review threads. Linked issues must be free of active claims and their dependencies must be closed. Every integrated parent must have merged into the configured base. An empty effective check list stops merges.
+- Behind PRs queue for an update (`deferred: waits for its turn`). A retargeted child with a merged parent refreshes its diff before the gate judges its risk. Open conflicts get a temporary PR hold and a `/devflow:sync` note. The gate can release its hold once GitHub reports the PR is mergeable. The gate holds `decisions:review` for a human unless `nextTask.trustDecisions` is true.
+- The gate records `devflow-gate-merged` when GitHub confirms the merge. It warns about cleanup failures and keeps branches that stacked children still use.
 
-Post-merge mode readies eligible dependent issues after human merges of same-repository PRs and retargets stacked devflow PRs when the merged PR has the devflow label and an unprotected head branch. A repository gets this mode only after upgrading its caller with `/devflow:init --upgrade` to a release that includes it.
+The close pass runs after same-repository merges by humans or the gate. For a non-default configured base it closes linked issues before readying eligible dependents. It clears `labels.inProgress`, `labels.review`, and `labels.blocked` from closed linked issues and retargets stacked devflow PRs when the merged PR has the devflow label and an unprotected head branch.
 
 ## Safety
 

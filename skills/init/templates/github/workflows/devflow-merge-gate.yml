@@ -4,16 +4,18 @@ name: Devflow Merge Gate
 # labelled `devflow` + `risk:low` whose required checks are green and whose review threads are resolved.
 # Controlled by `mergeGate` in .claude/devflow.json (enabled, dryRun, requiredChecks, method).
 #
-# MUST live on the repository DEFAULT branch: `workflow_run` and `status` triggers only run from there.
+# MUST live on the repository DEFAULT branch: `workflow_run`, `status` and `schedule` triggers only run from there.
 # Secret DEVFLOW_GATE_TOKEN = fine-grained PAT, scoped to this repository only, with Contents: read/write
 # and Pull requests: read/write. A PAT is needed because pushes and merges made with GITHUB_TOKEN do not
 # trigger other workflows (CI would never re-run after update-branch or a merge).
-# Also grant Issues: read/write for epic auto-readying.
+# Also grant Issues: read/write for labels, comments and issue closure.
 # Human merges ready eligible dependents and retarget stacked devflow PRs. The PAT needs no new permissions.
 # /devflow:init fills the workflow_run list below.
 # Installed by the devflow plugin.
 
 on:
+  schedule:
+    - cron: '*/15 * * * *'
   workflow_run:
     # List every workflow that produces a mergeGate.requiredChecks entry, including the review workflow.
     # The `devflow/review` commit status is created with GITHUB_TOKEN and therefore does NOT fire `status`
@@ -57,7 +59,7 @@ jobs:
           GATE_TOKEN: ${{ secrets.DEVFLOW_GATE_TOKEN }}
         run: |
           if [ -z "$GATE_TOKEN" ]; then
-            echo "::error::Secret DEVFLOW_GATE_TOKEN is not set. Create a fine-grained PAT (this repo only, Contents RW + Pull requests RW, plus Issues RW for epic auto-readying; no Checks or Commit statuses permission, the gate reads those with the workflow token) and add it as a repository secret."
+            echo "::error::Secret DEVFLOW_GATE_TOKEN is not set. Create a fine-grained PAT (this repo only, Contents RW + Pull requests RW, plus Issues RW for labels, comments and issue closure; no Checks or Commit statuses permission, the gate reads those with the workflow token) and add it as a repository secret."
             exit 1
           fi
 

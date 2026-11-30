@@ -12,6 +12,7 @@ const fs = require('fs');
 
 const CONFIG_PATH = '.claude/devflow.json';
 const CONFLICT_MARKER = '<!-- devflow-gate:conflict -->';
+const CONFLICT_RECORD = /^<!-- devflow-gate:conflict event=(\d+) -->/;
 const AUTO_READY_MARKER = '<!-- devflow-auto-ready -->';
 const GATE_MERGED_MARKER = '<!-- devflow-gate-merged -->';
 const ALWAYS_PROTECTED = ['main', 'master', 'develop', 'trunk', 'production'];
@@ -269,22 +270,77 @@ async function relabelHigh({ github, context, core }, config, pr) {
   }
 }
 
-async function blockOnConflict({ github, context }, config, pr, dryRun) {
-  const { owner, repo } = context.repo;
-  if (dryRun) return;
-  const blocked = [config.labels.blocked];
-  for (const n of [pr.number, ...linkedIssues(pr.body)]) {
-    await github.rest.issues.addLabels({ owner, repo, issue_number: n, labels: blocked });
+async function conflictComments({ github, context }, number) {
+  const args = { ...context.repo, issue_number: number, per_page: 100 };
+  const comments = await github.paginate(github.rest.issues.listComments, args);
+  return comments.filter(({ body }) => body?.startsWith(CONFLICT_MARKER) || CONFLICT_RECORD.test(body));
+}
+
+async function labelEvents({ github, context }, number) {
+  const args = { ...context.repo, issue_number: number, per_page: 100 };
+  const events = await github.paginate(github.rest.issues.listEvents, args);
+  return events.filter((e) => (e.event === 'labeled' || e.event === 'unlabeled') && e.label?.name)
+    .sort((a, b) => b.id - a.id);
+}
+
+async function blockOnConflict(ctx, config, pr, comments) {
+  const { github, context, core } = ctx;
+  const args = { ...context.repo, issue_number: pr.number };
+  const { data: viewer } = await github.rest.users.getAuthenticated();
+  const blocked = config.labels.blocked;
+  const previous = (await labelEvents(ctx, pr.number)).find((e) => e.label.name === blocked);
+  // A hold on the PR is sufficient. Linked issues can already be blocked for unrelated work.
+  const { data: fresh } = await github.rest.issues.get(args);
+  if (issueLabels(fresh).has(blocked)) return;
+  const noteBody = `\nThis branch conflicts with \`${pr.base.ref}\`, so the merge gate cannot continue. ` +
+    'Run `/devflow:sync` to resolve the conflicts. The gate checks again on the next pass.';
+  const note = comments.find((c) => c.user?.id === viewer.id) ||
+    (await github.rest.issues.createComment({ ...args, body: CONFLICT_MARKER + noteBody })).data;
+  await github.rest.issues.addLabels({ ...args, labels: [blocked] });
+  const event = (await labelEvents(ctx, pr.number)).find((e) => e.label.name === blocked);
+  if (event?.event !== 'labeled' || event.id <= (previous?.id || 0) || event.actor?.id !== viewer.id) {
+    core.warning(`#${pr.number}: could not verify ownership of the ${blocked} conflict label`);
+    return;
   }
-  const comments = await github.paginate(github.rest.issues.listComments, {
-    owner, repo, issue_number: pr.number, per_page: 100,
+  await github.rest.issues.updateComment({
+    ...context.repo, comment_id: note.id,
+    body: `<!-- devflow-gate:conflict event=${event.id} -->` + noteBody,
   });
-  if (comments.some((c) => (c.body || '').includes(CONFLICT_MARKER))) return;
-  await github.rest.issues.createComment({
-    owner, repo, issue_number: pr.number,
-    body: `${CONFLICT_MARKER}\nThis branch conflicts with \`${pr.base.ref}\`, so the merge gate cannot continue. ` +
-      'Run `/devflow:sync` to resolve the conflicts; the gate will pick the PR up again once it is clean.',
-  });
+}
+
+function mergeable(pr) {
+  return pr.mergeable === true && pr.mergeable_state !== 'dirty' && pr.mergeable_state !== 'unknown';
+}
+
+async function reconcileConflict(ctx, pr, comments, dryRun) {
+  if (dryRun || !mergeable(pr) || !comments.length) return pr;
+  const { github, context } = ctx;
+  const { data: viewer } = await github.rest.users.getAuthenticated();
+  const records = comments.filter((c) => c.user?.id === viewer.id);
+  if (!records.length) return pr;
+  const events = records.some((c) => CONFLICT_RECORD.test(c.body)) ? await labelEvents(ctx, pr.number) : [];
+  const names = issueLabels(pr);
+  for (const record of records) {
+    const id = Number(CONFLICT_RECORD.exec(record.body)?.[1]);
+    const event = events.find((e) => e.id === id);
+    if (id && !event) continue; // Preserve a verifiable record if the history read is incomplete.
+    const name = event?.label.name;
+    // A later unlabel or relabel supersedes the hold, even when the same account did it.
+    if (event && names.has(name) && event.actor?.id === viewer.id && event.event === 'labeled' &&
+        events.find((e) => e.label.name === name) === event) {
+      try {
+        await github.rest.issues.removeLabel({ ...context.repo, issue_number: pr.number, name });
+      } catch (error) {
+        if (error.status !== 404) throw error;
+      }
+      names.delete(name);
+    }
+    await github.rest.issues.updateComment({
+      ...context.repo, comment_id: record.id,
+      body: '<!-- devflow-gate:conflict-resolved -->\nGitHub now reports that this branch merges without conflicts.',
+    });
+  }
+  return { ...pr, labels: [...names] };
 }
 
 async function cleanStateLabels({ github, context, core }, { labels }, number, issue, dryRun) {
@@ -345,11 +401,11 @@ function hasOpenQuestions(body) {
   return questions !== '' && !/^None$/i.test(questions);
 }
 
-async function autoReadyAfterMerge(ctx, config, pr, dryRun, postMerge = false) {
+async function autoReadyAfterMerge(ctx, config, pr, dryRun, projectedClosed = [], postMerge = false) {
   const readied = [];
   const mode = config.spec?.autoReady;
   if (mode !== 'low' && mode !== 'all') return readied;
-  const projectClosure = dryRun && !postMerge;
+  const projected = new Set(projectedClosed);
   const { github, context, core } = ctx;
   const repo = context.repo;
   const repositoryPath = `/repos/${repo.owner}/${repo.repo}`.toLowerCase();
@@ -382,7 +438,7 @@ async function autoReadyAfterMerge(ctx, config, pr, dryRun, postMerge = false) {
     const children = new Set();
     function include(issue) {
       if (issue.repository_url?.toLowerCase().endsWith(repositoryPath) && !issue.pull_request &&
-          issue.state === 'open' && issue.number !== epic && !(projectClosure && closing.has(issue.number))) {
+          issue.state === 'open' && issue.number !== epic && !projected.has(issue.number)) {
         children.add(issue.number);
       }
     }
@@ -418,7 +474,7 @@ async function autoReadyAfterMerge(ctx, config, pr, dryRun, postMerge = false) {
         let waiting = false;
         for (const dep of dependencies) {
           // In a dry run, project the closure of issues this PR would close.
-          if (projectClosure && closing.has(dep)) continue;
+          if (projected.has(dep)) continue;
           const dependency = await read(dep);
           if (dependency.pull_request || dependency.state !== 'closed') {
             waiting = true;
@@ -455,21 +511,34 @@ async function autoReadyAfterMerge(ctx, config, pr, dryRun, postMerge = false) {
 
 async function retargetStackedPulls({ github, context, core }, headRef, targetBase, { label, dryRun } = {}) {
   const { owner, repo } = context.repo;
-  const children = await github.paginate(github.rest.pulls.list, {
-    owner, repo, state: 'open', base: headRef, per_page: 100,
-  });
   const retargeted = [];
+  let complete = true;
+  let children;
+  try {
+    children = await github.paginate(github.rest.pulls.list, {
+      owner, repo, state: 'open', base: headRef, per_page: 100,
+    });
+  } catch (error) {
+    core.warning(`Could not list PRs stacked on ${headRef}: ${error.message}`);
+    return { retargeted, complete: false };
+  }
   for (const child of children) {
     if (child.base.ref !== headRef || (label !== undefined && !issueLabels(child).has(label))) continue;
     if (dryRun) {
       core.info(`would retarget #${child.number} to ${targetBase}`);
     } else {
-      await github.rest.pulls.update({ owner, repo, pull_number: child.number, base: targetBase });
-      core.info(`Retargeted #${child.number} to ${targetBase}`);
+      try {
+        await github.rest.pulls.update({ owner, repo, pull_number: child.number, base: targetBase });
+        core.info(`Retargeted #${child.number} to ${targetBase}`);
+      } catch (error) {
+        complete = false;
+        core.warning(`#${child.number}: could not retarget to ${targetBase}: ${error.message}`);
+        continue;
+      }
     }
     retargeted.push(child.number);
   }
-  return retargeted;
+  return { retargeted, complete };
 }
 
 // GitHub closes linked issues only for merges into the default branch. For a merge into a baseBranch that is
@@ -503,10 +572,11 @@ async function closeMergedIssues({ github, context, core }, config, pr, dryRun) 
 
 async function postMergePass(ctx, config, pr, dryRun) {
   const closed = await closeMergedIssues(ctx, config, pr, dryRun);
-  const readied = await autoReadyAfterMerge(ctx, config, pr, dryRun, true);
-  const retargeted = issueLabels(pr).has(config.labels.devflow) && !isProtectedRef(pr.head.ref, config.baseBranch)
+  const readied = await autoReadyAfterMerge(ctx, config, pr, dryRun, dryRun ? closed : [], true);
+  if (!dryRun) await cleanupClosedLinkedIssues(ctx, config, pr);
+  const { retargeted } = issueLabels(pr).has(config.labels.devflow) && !isProtectedRef(pr.head.ref, config.baseBranch)
     ? await retargetStackedPulls(ctx, pr.head.ref, pr.base.ref, { label: config.labels.devflow, dryRun })
-    : [];
+    : { retargeted: [] };
   const list = (numbers) => numbers.map((number) => `#${number}`).join(', ') || 'none';
   const summary = ctx.core.summary.addHeading('Devflow merge gate (post-merge)', 2);
   summary.addRaw(`Merged PR #${pr.number}\n\n`, true);
@@ -518,14 +588,9 @@ async function postMergePass(ctx, config, pr, dryRun) {
   await summary.write();
 }
 
-async function mergeAndRetarget({ github, context, core }, config, pr, dryRun) {
+async function mergePull({ github, context }, config, pr) {
   const { owner, repo } = context.repo;
-  const { baseBranch, mergeGate } = config;
-  if (dryRun) {
-    await autoReadyAfterMerge({ github, context, core }, config, pr, dryRun);
-    return 'would merge';
-  }
-  const method = mergeGate.method || 'merge';
+  const method = config.mergeGate.method || 'merge';
   const mergeArgs = { owner, repo, pull_number: pr.number, merge_method: method, sha: pr.head.sha };
   if (method === 'merge' || method === 'squash') {
     // Mark the merge so `/devflow:release` and `/devflow:report` can tell the gate from a human.
@@ -533,9 +598,40 @@ async function mergeAndRetarget({ github, context, core }, config, pr, dryRun) {
     mergeArgs.commit_message = `${pr.title || ''}\n\nMerged-by: devflow merge gate`;
   }
   const { data: result } = await github.rest.pulls.merge(mergeArgs);
-  if (result?.merged === false) throw new Error(result.message || 'GitHub did not merge the pull request');
-  // Best effort, and before cleanup: the merge already happened, so neither a failed comment nor a
-  // failed retarget or branch delete may cost the marker.
+  if (result?.merged !== true) throw new Error(result?.message || 'GitHub did not confirm the merge');
+}
+
+function sameRepository(pr) {
+  return !!pr.head?.repo?.full_name && pr.head.repo.full_name === pr.base?.repo?.full_name;
+}
+
+async function deleteMergedBranch({ github, context, core }, pr) {
+  const ref = `heads/${pr.head.ref}`;
+  try {
+    // Recheck after retargeting because another PR could have started using the branch.
+    const children = await github.paginate(github.rest.pulls.list, {
+      ...context.repo, state: 'open', base: pr.head.ref, per_page: 100,
+    });
+    if (children.some((child) => child.base.ref === pr.head.ref)) return;
+  } catch (error) {
+    core.warning(`#${pr.number}: could not verify that ${pr.head.ref} is unused: ${error.message}`);
+    return;
+  }
+  try {
+    await github.rest.git.deleteRef({ ...context.repo, ref });
+  } catch (error) {
+    try {
+      await github.rest.git.getRef({ ...context.repo, ref });
+    } catch (readError) {
+      if (readError.status === 404) return;
+    }
+    core.warning(`#${pr.number}: could not delete ${pr.head.ref}: ${error.message}`);
+  }
+}
+
+async function cleanupAfterMerge(ctx, config, pr) {
+  const { github, context, core } = ctx;
+  const { owner, repo } = context.repo;
   try {
     await github.rest.issues.createComment({
       owner, repo, issue_number: pr.number,
@@ -544,55 +640,198 @@ async function mergeAndRetarget({ github, context, core }, config, pr, dryRun) {
   } catch (e) {
     core.warning(`Could not post the merge marker on #${pr.number}: ${e.message}`);
   }
-  await autoReadyAfterMerge({ github, context, core }, config, pr, dryRun);
-  // Children stacked on this branch must move to the base before the branch disappears.
-  await retargetStackedPulls({ github, context, core }, pr.head.ref, baseBranch);
-  const sameRepo = pr.head.repo && pr.base.repo && pr.head.repo.full_name === pr.base.repo.full_name;
-  if (sameRepo && !isProtectedRef(pr.head.ref, baseBranch)) {
-    await github.rest.git.deleteRef({ owner, repo, ref: `heads/${pr.head.ref}` });
+  if (sameRepository(pr)) {
+    // The closed event owns issue closure and auto-ready. Move children before deleting the head.
+    if (!isProtectedRef(pr.head.ref, config.baseBranch)) {
+      const { complete } = await retargetStackedPulls(ctx, pr.head.ref, config.baseBranch);
+      if (complete) await deleteMergedBranch(ctx, pr);
+    }
+  } else {
+    await autoReadyAfterMerge(ctx, config, pr, false);
+    await cleanupClosedLinkedIssues(ctx, config, pr);
   }
-  return 'merged';
+}
+
+async function cleanupClosedLinkedIssues(ctx, config, pr) {
+  const { github, context, core } = ctx;
+  for (const n of linkedIssues(pr.body)) {
+    try {
+      const { data: issue } = await github.rest.issues.get({ ...context.repo, issue_number: n });
+      if (issue.state === 'closed') await cleanStateLabels(ctx, config, n, issue, false);
+    } catch (error) {
+      core.warning(`#${n}: could not read issue for label cleanup: ${error.message}`);
+    }
+  }
+}
+
+// Ship emits a single stack line. An integrated stack includes implicit lane parents as well
+// as parents from Depends on. Parse the whole parent list before the generated suffix.
+function stackParents(body) {
+  const line = /^Stacked on (.+?); (it retargets to .+ when that PR merges\.|merged into this branch at [a-f0-9]*\.)/m
+    .exec(body || '');
+  if (!line) return { numbers: [], integrated: false };
+  const integrated = line[2].startsWith('merged into');
+  const parents = line[1].split(/, | and /);
+  const numbers = parents.map((parent) => Number(/^#(\d+) \(\S+\)$/.exec(parent)?.[1]));
+  return { numbers, integrated };
+}
+
+const orderedNumbers = (numbers) => [...new Set(numbers)].sort((a, b) => a - b);
+const dependencyNumbers = (body) => orderedNumbers(
+  [...(body || '').matchAll(/\bDepends on #(\d+)\b/gi)].map((match) => Number(match[1])),
+);
+
+function readPull({ github, context }, number) {
+  return github.rest.pulls.get({ ...context.repo, pull_number: number }).then(({ data }) => data);
+}
+
+async function readLandedParent(ctx, config, number) {
+  try {
+    const parent = await readPull(ctx, number);
+    const { owner, repo } = ctx.context.repo;
+    if (parent?.merged_at && parent.base?.ref === config.baseBranch &&
+        parent.base.repo?.full_name?.toLowerCase() === `${owner}/${repo}`.toLowerCase()) return parent;
+  } catch (error) {
+    ctx.core.info(`Could not verify parent PR #${number}: ${error.message}`);
+  }
+  return null;
+}
+
+async function readDependencies(ctx, config, pr) {
+  // Cache only within this read, never across priority ordering, candidates or the final recheck.
+  const state = {};
+  const read = (number) => readIssueCached(ctx, state, number);
+  const inputs = [];
+  for (const number of orderedNumbers(linkedIssues(pr.body))) {
+    const issue = await read(number);
+    if (issueLabels(issue).has(config.labels.inProgress)) {
+      return { action: 'deferred', reason: `linked issue #${number} has ${config.labels.inProgress}` };
+    }
+    inputs.push([number, dependencyNumbers(issue.body)]);
+  }
+  for (const number of orderedNumbers(inputs.flatMap(([, deps]) => deps))) {
+    const dependency = await read(number);
+    if (dependency.state !== 'closed' || dependency.pull_request) {
+      return { action: 'skipped', reason: `waits for dependency #${number} (${dependency.state})` };
+    }
+  }
+  const stack = stackParents(pr.body);
+  if (stack.integrated) {
+    if (stack.numbers.length < 2 || stack.numbers.some((number) => !number)) {
+      return { action: 'skipped', reason: 'could not read all integrated parent PR numbers' };
+    }
+    for (const number of stack.numbers) {
+      if (!await readLandedParent(ctx, config, number)) {
+        return { action: 'skipped', reason: `waits for parent PR #${number} to merge into ${config.baseBranch}` };
+      }
+    }
+  }
+  return { inputs: JSON.stringify(inputs) };
+}
+
+function ineligible(pr, config) {
+  const { labels, baseBranch } = config;
+  const names = issueLabels(pr);
+  if (pr.state !== 'open') return 'PR is no longer open';
+  if (pr.draft) return 'draft';
+  if (!names.has(labels.devflow)) return `missing ${labels.devflow} label`;
+  if (names.has(labels.riskHigh)) return `${labels.riskHigh}: waits for a human`;
+  if (!names.has(labels.riskLow)) return 'no risk label: waits for a human';
+  if (names.has(labels.blocked)) return 'blocked';
+  if (names.has(labels.decisionsReview) && config.nextTask?.trustDecisions !== true) {
+    return `${labels.decisionsReview}: waits for a human`;
+  }
+  if (pr.base.ref !== baseBranch) return `stacked on ${pr.base.ref}: waits for its parent`;
+  return null;
+}
+
+function pullInputs(pr) {
+  const ref = (branch) => [branch.ref, branch.sha, branch.repo?.full_name];
+  const { numbers, integrated } = stackParents(pr.body);
+  return JSON.stringify([ref(pr.head), ref(pr.base), orderedNumbers(linkedIssues(pr.body)), numbers, integrated]);
+}
+
+async function recheckCandidate(ctx, config, checked, dependencies) {
+  const freshDependencies = await readDependencies(ctx, config, checked);
+  if (freshDependencies.reason) return { action: 'deferred', reason: freshDependencies.reason };
+  if (freshDependencies.inputs !== dependencies.inputs) {
+    return { action: 'deferred', reason: 'linked issue dependencies changed' };
+  }
+  const fresh = await readPull(ctx, checked.number);
+  const reason = ineligible(fresh, config);
+  if (reason) return { action: 'deferred', reason };
+  if (pullInputs(fresh) !== pullInputs(checked)) {
+    return { action: 'deferred', reason: 'PR head, base or dependency inputs changed' };
+  }
+  if (!mergeable(fresh)) return { action: 'deferred', reason: 'PR mergeability changed' };
+  return { pr: fresh };
+}
+
+async function behindCount({ github, context }, pr, base = pr.base.ref) {
+  const { data } = await github.rest.repos.compareCommitsWithBasehead({
+    ...context.repo, basehead: `${base}...${pr.head.sha}`,
+  });
+  return data.behind_by || 0;
+}
+
+async function updateBehind(ctx, config, pr, dependencies, state, behind, dryRun) {
+  if (state.slotTaken) return { action: 'deferred', reason: 'deferred: waits for its turn' };
+  const final = await recheckCandidate(ctx, config, pr, dependencies);
+  if (final.reason) return final;
+  if (!dryRun) {
+    await ctx.github.rest.pulls.updateBranch({
+      ...ctx.context.repo, pull_number: pr.number, expected_head_sha: pr.head.sha,
+    });
+  }
+  state.slotTaken = true;
+  return {
+    action: dryRun ? 'would update' : 'updated',
+    reason: `behind ${pr.base.ref} by ${behind}; CI will re-run`,
+  };
 }
 
 // Returns {action, reason}. Rules run in order; the first failing one decides.
 async function evaluate(ctx, config, listed, state) {
-  const { github, context } = ctx;
-  const { owner, repo } = context.repo;
-  const { labels, mergeGate, baseBranch } = config;
-  const dryRun = mergeGate.dryRun !== false;
-  const names = new Set((listed.labels || []).map((l) => l.name));
+  const { github, context, core } = ctx;
+  const dryRun = config.mergeGate.dryRun !== false;
+  const listedReason = ineligible(listed, config);
+  const listedBlocked = listedReason === 'blocked';
+  if (listedReason && !listedBlocked) return { action: 'skipped', reason: listedReason };
+  const mergeTaken = { action: 'deferred', reason: 'deferred: one merge per run' };
+  if (state.merged && !listedBlocked) return mergeTaken;
 
-  if (listed.draft) return { action: 'skipped', reason: 'draft' };
-  if (names.has(labels.riskHigh)) return { action: 'skipped', reason: `${labels.riskHigh}: waits for a human` };
-  if (!names.has(labels.riskLow)) return { action: 'skipped', reason: 'no risk label: waits for a human' };
-  if (names.has(labels.blocked)) return { action: 'skipped', reason: 'blocked' };
-  // Decisions taken by the run: a human looks first, unless the project trusts them. Before any API call.
-  if (names.has(labels.decisionsReview) && config.nextTask?.trustDecisions !== true) {
-    return { action: 'skipped', reason: `${labels.decisionsReview}: waits for a human` };
+  // For a listed hold, read the PR before deciding whether the hold still applies.
+  let dependencies = listedBlocked ? null : await readDependencies(ctx, config, listed);
+  if (dependencies?.reason) return dependencies;
+  let pr = await readPull(ctx, listed.number);
+  const comments = await conflictComments(ctx, pr.number);
+  pr = await reconcileConflict(ctx, pr, comments, dryRun);
+  const reason = ineligible(pr, config);
+  if (reason) return { action: listedBlocked ? 'skipped' : 'deferred', reason };
+  if (state.merged) return mergeTaken;
+  if (pullInputs(pr) !== pullInputs(listed)) {
+    return { action: 'deferred', reason: 'PR head, base or dependency inputs changed since listing' };
   }
-  if (listed.base.ref !== baseBranch) {
-    return { action: 'skipped', reason: `stacked on ${listed.base.ref}: waits for its parent` };
-  }
-  if (state.merged) return { action: 'deferred', reason: 'deferred: one merge per run' };
+  dependencies ??= await readDependencies(ctx, config, pr);
+  if (dependencies.reason) return dependencies;
 
-  // A PR merges only when every issue its linked issues depend on is closed.
-  const readIssue = (number) => readIssueCached(ctx, state, number);
-  for (const n of linkedIssues(listed.body)) {
-    const re = /depends on #(\d+)/gi;
-    const body = (await readIssue(n)).body || '';
-    let m;
-    while ((m = re.exec(body))) {
-      const dep = Number(m[1]);
-      if ((await readIssue(dep)).state === 'open') {
-        return { action: 'skipped', reason: `waits for dependency #${dep} (open)` };
+  // A retargeted child can still show a squash-merged parent's files in the old diff.
+  // When that parent is confirmed in the configured base, refresh the child first.
+  const stack = stackParents(pr.body);
+  let behind;
+  if (!stack.integrated && stack.numbers.length === 1 && stack.numbers[0] && mergeable(pr)) {
+    const parent = await readLandedParent(ctx, config, stack.numbers[0]);
+    if (parent?.merge_commit_sha) {
+      behind = await behindCount(ctx, pr);
+      // Once the child contains the landing commit, use the ordinary risk-first order.
+      if (behind > 0 && await behindCount(ctx, pr, parent.merge_commit_sha) > 0) {
+        return updateBehind(ctx, config, pr, dependencies, state, behind, dryRun);
       }
     }
   }
 
-  const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: listed.number });
-  // The risk label is a claim; the files are the evidence. Checked before anything that touches the branch.
   const files = await github.paginate(github.rest.pulls.listFiles, {
-    owner, repo, pull_number: pr.number, per_page: 100,
+    ...context.repo, pull_number: pr.number, per_page: 100,
   });
   const hit = highRiskHit(files, config);
   if (hit) {
@@ -602,34 +841,17 @@ async function evaluate(ctx, config, listed, state) {
       reason: `touches ${hit.file} (${hit.glob}): waits for a human`,
     };
   }
-
-  if (pr.mergeable === null || pr.mergeable === undefined) {
-    return { action: 'skipped', reason: 'mergeability not computed yet' };
-  }
   if (pr.mergeable === false || pr.mergeable_state === 'dirty') {
-    await blockOnConflict(ctx, config, pr, dryRun);
+    if (!dryRun) await blockOnConflict(ctx, config, pr, comments);
     return {
       action: dryRun ? 'would block' : 'blocked',
       reason: `conflicts with ${pr.base.ref}: run /devflow:sync`,
     };
   }
+  if (!mergeable(pr)) return { action: 'skipped', reason: 'mergeability not computed yet' };
 
-  const cmp = await github.rest.repos.compareCommitsWithBasehead({
-    owner, repo, basehead: `${pr.base.ref}...${pr.head.sha}`,
-  });
-  const behind = cmp.data.behind_by || 0;
-  if (behind > 0) {
-    // One update per run: a later behind candidate waits, since the update re-runs CI for the new head.
-    if (state.slotTaken) return { action: 'deferred', reason: 'deferred: waits for its turn' };
-    if (!dryRun) {
-      await github.rest.pulls.updateBranch({ owner, repo, pull_number: pr.number, expected_head_sha: pr.head.sha });
-    }
-    state.slotTaken = true;
-    return {
-      action: dryRun ? 'would update' : 'updated',
-      reason: `behind ${pr.base.ref} by ${behind}; CI will re-run`,
-    };
-  }
+  behind ??= await behindCount(ctx, pr);
+  if (behind > 0) return updateBehind(ctx, config, pr, dependencies, state, behind, dryRun);
 
   const checks = await checksGreen(ctx, pr.head.sha, effectiveRequiredChecks(config));
   if (!checks.ok) {
@@ -641,21 +863,27 @@ async function evaluate(ctx, config, listed, state) {
   const open = await unresolvedThreads(ctx, pr);
   if (open > 0) return { action: 'skipped', reason: `${open} unanswered review threads` };
 
-  const action = await mergeAndRetarget(ctx, config, pr, dryRun);
-  state.merged = true;
-  if (action === 'merged') {
-    for (const n of linkedIssues(pr.body)) {
-      let issue;
-      try {
-        ({ data: issue } = await github.rest.issues.get({ owner, repo, issue_number: n }));
-      } catch (e) {
-        ctx.core.warning(`#${n}: could not read issue for label cleanup: ${e.message}`);
-        continue;
-      }
-      await cleanStateLabels(ctx, config, n, issue, dryRun);
-    }
+  const final = await recheckCandidate(ctx, config, pr, dependencies);
+  if (final.reason) return final;
+  if (final.pr.mergeable_state === 'behind') {
+    return { action: 'deferred', reason: 'PR is now behind its base' };
   }
-  return { action, reason: 'all checks green, no unresolved threads' };
+  const mergeReason = 'all checks green, no unresolved threads';
+  if (dryRun) {
+    await autoReadyAfterMerge(ctx, config, final.pr, true, linkedIssues(final.pr.body));
+    state.merged = true;
+    return { action: 'would merge', reason: mergeReason };
+  }
+
+  await mergePull(ctx, config, final.pr);
+  state.merged = true;
+  const result = { action: 'merged', reason: mergeReason };
+  try {
+    await cleanupAfterMerge(ctx, config, final.pr);
+  } catch (error) {
+    core.warning(`#${pr.number}: could not finish post-merge cleanup: ${error.message}`);
+  }
+  return result;
 }
 
 async function writeSummary(core, rows, dryRun) {
@@ -677,8 +905,7 @@ module.exports = async function gate({ github, context, core, config, reader }) 
   try {
     const postMerge = context.eventName === 'pull_request' && context.payload?.action === 'closed';
     const pr = context.payload?.pull_request;
-    if (postMerge && (pr?.merged !== true || !pr.head?.repo?.full_name ||
-        pr.head.repo.full_name !== pr.base?.repo?.full_name)) return;
+    if (postMerge && (pr?.merged !== true || !sameRepository(pr))) return;
     const cfg = config ? withDefaults(config) : await loadConfig(ctx);
     if (postMerge ? cfg.mergeGate.enabled !== true : !cfg.mergeGate.enabled) {
       core.info('Merge gate disabled (mergeGate.enabled is not true).');
