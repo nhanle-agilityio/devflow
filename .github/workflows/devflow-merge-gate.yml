@@ -42,6 +42,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.repository.default_branch || '' }}
+          persist-credentials: false
 
       - name: Checkout the devflow gate script
         uses: actions/checkout@v7
@@ -64,6 +65,7 @@ jobs:
       - name: Run the merge gate
         uses: actions/github-script@v9
         env:
+          GATE_TOKEN: ${{ secrets.DEVFLOW_GATE_TOKEN }}
           DEVFLOW_CHECKS_TOKEN: ${{ github.token }}
         with:
           github-token: ${{ secrets.DEVFLOW_GATE_TOKEN }}

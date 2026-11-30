@@ -109,7 +109,7 @@ With the default question policy, `decide` takes the recommended option and reco
 - Behind PRs queue for an update (`deferred: waits for its turn`). A retargeted child with a merged parent refreshes its diff before the gate judges its risk. Open conflicts get a temporary PR hold and a `/devflow:sync` note. The gate can release its hold once GitHub reports the PR is mergeable. The gate holds `decisions:review` for a human unless `nextTask.trustDecisions` is true.
 - The gate records `devflow-gate-merged` when GitHub confirms the merge. It warns about cleanup failures and keeps branches that stacked children still use.
 
-The close pass runs after same-repository merges by humans or the gate. For a non-default configured base it closes linked issues before readying eligible dependents. It clears `labels.inProgress`, `labels.review`, and `labels.blocked` from closed linked issues and retargets stacked devflow PRs when the merged PR has the devflow label and an unprotected head branch.
+The close pass runs after same-repository merges by humans or the gate. For a non-default configured base it closes linked issues before readying eligible dependents. If the gate workflow is absent from that base, a scheduled run handles the missed issue closures and readies eligible dependents. The close pass clears `labels.inProgress`, `labels.review`, and `labels.blocked` from closed linked issues and retargets stacked devflow PRs when the merged PR has the devflow label and an unprotected head branch.
 
 ## Safety
 
