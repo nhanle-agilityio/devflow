@@ -1,5 +1,6 @@
 'use strict';
 // #106: changelog fragments wired into the engine prompts, the reviewer, the docs and this repository.
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -25,7 +26,7 @@ async function run(cfg) {
       case 'branch': return { ok: true, branch: 'feat/7-x' };
       case 'implement':
       case 'fix': return { status: 'done', summary: 's', commits: ['a b'], filesChanged: ['src/x.py'], assumptions: [], outOfScope: [], touchesUi: false, specRead: 'none' };
-      case 'check': return ++checks === 1 ? { passed: false, failures: [{ check: 'test', output: 'boom' }] } : { passed: true, failures: [] };
+      case 'check': return ++checks === 1 ? checkReply({ failures: [{ check: 'test', output: 'boom' }] }) : checkReply();
       case 'scan': return { scanned: true, hits: [] };
       case 'review': return { issueRead: true, verdict: 'pass', findings: [] };
       case 'ship': return { ok: true, prNumber: 101, url: 'u' };

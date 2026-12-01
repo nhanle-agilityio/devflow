@@ -1,6 +1,7 @@
 'use strict';
 // #180: the Workflow runtime forbids Date.now() / new Date(). A run that records a decision must not use the clock:
 // the date of a "## Decisions" line comes from args.runDate, else the claimId prefix, else "undated".
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -43,7 +44,10 @@ async function run(args, q) {
     calls.push({ l, prompt });
     const n = Number((/#(\d+)/.exec(l) || [])[1]);
     if (l === 'select issues') return { issues: args.issues.map((i) => ({ number: i, title: 't' + i, labels: ['risk:high'], body: 'spec docs/specs/a.md', dependsOn: [], parents: [] })), skipped: [] };
-    if (l.startsWith('claim check')) return { claimPresent: true };
+    if (l.startsWith('claim check')) return {
+      issueOpen: true, issueLabels: ['risk:high'], lastBlockedAt: null, additionalCloses: [],
+      claims: [{ commentId: 10 + n, claimId: String(args.claimId || 'run'), createdAt: '2026-01-01T00:00:05Z' }],
+    };
     if (l.startsWith('claim')) return { taken: false, claims: [{ commentId: 10 + n, claimId: String(args.claimId || 'run'), createdAt: '2026-01-01T00:00:05Z', author: 'me' }], labels: ['risk:high'], specPath: '', introducedBy: false };
     if (l.startsWith('branch')) return { ok: true, branch: 'feat/' + n + '-x' };
     if (l.startsWith('plan')) {
@@ -54,8 +58,8 @@ async function run(args, q) {
     if (l.startsWith('qa')) return { status: 'done', tests: [{ rowId: 'T1.1', test: 't' }], filesChanged: [], questions: [], specRead: 'docs/specs/a.md' };
     if (l.startsWith('commit')) return { ok: true, commits: ['t1 test(#1): x'], failedFirst: true, failureNote: '404' };
     if (l.startsWith('implement') || l.startsWith('fix')) return { status: 'done', summary: 's', commits: ['a b'], filesChanged: ['src/x.js'], assumptions: [], outOfScope: [], touchesUi: false, specRead: 'docs/specs/a.md', questions: [] };
-    if (l.startsWith('check')) return { passed: true, failures: [] };
-    if (l.startsWith('verify')) return { ran: true, mode: 'http', steps: [], notes: '' };
+    if (l.startsWith('check')) return checkReply();
+    if (l.startsWith('verify')) return { ran: true, mode: 'http', steps: [], notes: '', head: 'a'.repeat(40) };
     if (l.startsWith('scan')) return { scanned: true, hits: [], changedFiles: ['src/x.js'], files: ['src/x.js'] };
     if (l.startsWith('review')) return { issueRead: true, verdict: 'pass', findings: [] };
     if (l.startsWith('ship')) return { ok: true, prNumber: 100 + n, url: 'u' + n };

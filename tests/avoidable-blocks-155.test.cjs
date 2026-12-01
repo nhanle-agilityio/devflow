@@ -1,5 +1,6 @@
 'use strict';
 
+const { checkReply } = require('./check-reply.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -27,7 +28,10 @@ async function run({ body = '', sourceRead = 'none', plan = {}, review = {}, nex
   const agent = async (prompt, options) => {
     const stage = options.label.split(' ')[0];
     calls.push({ stage, prompt });
-    if (options.label.startsWith('claim check')) return { claimPresent: true };
+    if (options.label.startsWith('claim check')) return {
+      issueOpen: true, issueLabels: issue.labels, lastBlockedAt: null, additionalCloses: [],
+      claims: [{ commentId: 1, claimId: 'C-me', createdAt: '2026-01-01T00:00:05Z' }],
+    };
     switch (stage) {
       case 'select':
         return { issues: [issue], skipped: [] };
@@ -52,7 +56,7 @@ async function run({ body = '', sourceRead = 'none', plan = {}, review = {}, nex
           assumptions: [], outOfScope: [], touchesUi: false, specRead: sourceRead,
         };
       case 'check':
-        return { passed: true, failures: [] };
+        return checkReply();
       case 'scan':
         return { scanned: true, hits: [] };
       case 'review':

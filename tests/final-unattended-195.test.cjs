@@ -1,5 +1,6 @@
 'use strict';
 // #195: unattended ticks recover stopped lanes and keep ownership through Ship.
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -124,12 +125,15 @@ async function runIssue(claimPresent) {
     const label = o.label;
     calls.push({ label, prompt });
     if (label === 'select issues') return { issues: [{ number: 7, title: 'Task', body: '', labels, dependsOn: [], parents: [] }], skipped: [] };
-    if (label.startsWith('claim check')) return { claimPresent };
+    if (label.startsWith('claim check')) return {
+      issueOpen: true, issueLabels: labels, lastBlockedAt: null,
+      claims: claimPresent ? [{ claimId, commentId: 1, createdAt: now }] : [],
+    };
     if (label.startsWith('claim #')) return { taken: false, assignedByRun: false, labels, claims: [{ claimId, commentId: 1, createdAt: now }] };
     if (label.startsWith('branch')) return { ok: true, branch: 'feat/7-task' };
     if (label.startsWith('plan')) return { status: 'ready', plan: 'Implement the task', qaFiles: [], devFiles: ['src/x.js'], questions: [], acceptanceCriteria: 0 };
     if (label.startsWith('implement')) return { status: 'done', filesChanged: ['src/x.js'], commits: [], questions: [] };
-    if (label.startsWith('check')) return { passed: true, failures: [] };
+    if (label.startsWith('check')) return checkReply();
     if (label.startsWith('changed-files')) return { files: ['src/x.js'] };
     if (label.startsWith('scan')) return { scanned: true, hits: [], changedFiles: ['src/x.js'] };
     if (label.startsWith('review')) return { issueRead: true, verdict: 'pass', findings: [] };

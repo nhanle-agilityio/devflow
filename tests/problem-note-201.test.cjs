@@ -1,5 +1,6 @@
 'use strict';
 // #201: a non-empty problem on a successful stage is a note, not a failure (3.4.0 regression).
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -50,7 +51,10 @@ async function runIssue({ body = '', labels = ['risk:high'], config = {}, replie
       taken: false, assignedByRun: false, labels, specPath: '', retryCount: 0,
       claims: [{ claimId, commentId: 1, createdAt: '2026-11-27T12:00:00Z' }],
     },
-    'claim check': { claimPresent: true },
+    'claim check': {
+      issueOpen: true, issueLabels: labels, lastBlockedAt: null, additionalCloses: [],
+      claims: [{ claimId, commentId: 1, createdAt: '2026-11-27T12:00:00Z' }],
+    },
     branch: { ok: true, branch: 'feat/7-health' },
     plan: { status: 'ready', plan: 'Add health check', questions: [], qaFiles: [], devFiles: [devFile],
       specRead, acceptanceCriteria: 0, httpOrE2eRows: body.includes('| http |') },
@@ -59,8 +63,8 @@ async function runIssue({ body = '', labels = ['risk:high'], config = {}, replie
     fix: implemented,
     'qa-fix': { ...implemented, filesChanged: [qaFile] },
     commit: { ok: true, commits: ['abc test(#7): health', 'def feat(#7): health'], redConfirmed: true },
-    check: { passed: true, failures: [] },
-    verify: { ran: true, mode: 'http', steps: [], notes: '' },
+    check: checkReply(),
+    verify: { ran: true, mode: 'http', head: 'a'.repeat(40), steps: [], notes: '' },
     'changed-files': { ok: true, files: [devFile] },
     scan: { scanned: true, hits: [], changedFiles: [devFile] },
     review: { issueRead: true, verdict: 'pass', findings: [] },
@@ -160,7 +164,7 @@ test('N5 the ship summary comes from the latest fix, not the stale implementatio
     implement: { summary: 'S1-stale summary' },
     fix: { summary: 'S2-fixed summary' },
     // The harness reads replies[stage] twice per call (null check, then spread).
-    get check() { return checks++ < 2 ? { passed: false, failures: [{ check: 'test', output: 'boom' }] } : { passed: true, failures: [] }; },
+    get check() { return checks++ < 2 ? checkReply({ failures: [{ check: 'test', output: 'boom' }] }) : checkReply(); },
   };
   const run = await runIssue({ replies });
   assert.equal(run.entry.status, 'pr', run.entry.reason);

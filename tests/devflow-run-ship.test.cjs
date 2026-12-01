@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -48,6 +48,7 @@ function repo(t) {
   git('commit', '-m', 'initial config');
   git('remote', 'add', 'origin', origin);
   return {
+    cwd,
     git,
     remoteRefs: () => git('--git-dir', origin, 'for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads'),
     push: (name, ...args) => invoke(['push', '--branch', name, ...args], { cwd }),
@@ -75,6 +76,37 @@ test('M5.1 pushes the current feature branch and sets its upstream without forci
   assert.equal(refused.status, 1, 'Expected a non-fast-forward push to fail');
   assert.equal(refused.output.ok, false);
   assert.equal(remoteRefs(), aheadRefs);
+});
+
+test('EN10 Ship pushes the checked SHA even when the local branch moves before Git starts the push', (t) => {
+  const { cwd, git, remoteRefs } = repo(t);
+  git('switch', '-c', branch);
+  const checked = git('rev-parse', 'HEAD');
+  const next = git('commit-tree', 'HEAD^{tree}', '-p', checked, '-m', 'unchecked commit');
+  const shim = path.join(path.dirname(cwd), 'shim');
+  fs.mkdirSync(shim);
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(shim, 'git'), '#!/bin/sh\n' +
+    'if [ "$1" = push ]; then "$REAL_GIT" update-ref HEAD "$NEXT_HEAD" || exit; fi\n' +
+    'exec "$REAL_GIT" "$@"\n', { mode: 0o755 });
+  const result = invoke(['push', '--branch', branch, '--head', checked], {
+    cwd, env: { ...process.env, NEXT_HEAD: next, REAL_GIT: realGit, PATH: shim + path.delimiter + process.env.PATH },
+  });
+  assertPushed(result, branch);
+  assert.equal(git('rev-parse', 'HEAD'), next);
+  assert.equal(remoteRefs(), checked + ' refs/heads/' + branch);
+  assert.equal(git('rev-parse', '--abbrev-ref', '@{upstream}'), 'origin/' + branch);
+  const stale = invoke(['push', '--branch', branch, '--head', checked], { cwd });
+  assert.equal(stale.status, 1);
+  assert.match(stale.output.error, /checked commit is no longer HEAD/i);
+  assert.equal(remoteRefs(), checked + ' refs/heads/' + branch);
+
+  git('config', 'remote.origin.fetch', '+refs/heads/main:refs/remotes/origin/main');
+  git('update-ref', '-d', 'refs/remotes/origin/' + branch);
+  assertPushed(invoke(['push', '--branch', branch, '--head', next], { cwd }), branch);
+  assert.equal(remoteRefs(), next + ' refs/heads/' + branch);
+  assert.equal(git('config', '--get', 'branch.' + branch + '.remote'), 'origin');
+  assert.equal(git('config', '--get', 'branch.' + branch + '.merge'), 'refs/heads/' + branch);
 });
 
 test('M5.2 refuses the base branch, a protected glob match, and a non-current branch', (t) => {

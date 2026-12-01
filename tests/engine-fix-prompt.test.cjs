@@ -1,6 +1,7 @@
 'use strict';
 // #57: the fix and review prompts of an issue with a spec path (or no spec at all) behave as in 2.9.0:
 // the base ref is interpolated, nothing reads the epic. Own file: tests/engine.test.cjs is QA-owned.
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -18,7 +19,10 @@ async function run(body, specRead) {
   const agent = async (prompt, o) => {
     const l = o.label.split(' ')[0];
     if (!(l in prompts)) prompts[l] = prompt;
-    if (o.label.startsWith('claim check')) return { claimPresent: true };
+    if (o.label.startsWith('claim check')) return {
+      issueOpen: true, issueLabels: [], lastBlockedAt: null, additionalCloses: [],
+      claims: [{ commentId: 11, claimId: ARGS.claimId, createdAt: '2026-01-01T00:00:05Z' }],
+    };
     switch (l) {
       case 'select': return { issues: [{ number: 1, title: 't', labels: [], body, dependsOn: [], parents: [] }], skipped: [] };
       case 'claim': return { taken: false, claims: [{ commentId: 11, claimId: 'C-me', createdAt: '2026-01-01T00:00:05Z' }], labels: [], specPath: '', introducedBy: false };
@@ -26,7 +30,7 @@ async function run(body, specRead) {
       case 'plan': return { status: 'ready', plan: 'P', questions: [], qaFiles: [], devFiles: ['src/x.py'], specRead, acceptanceCriteria: 0, httpOrE2eRows: false };
       case 'implement':
       case 'fix': return { status: 'done', summary: 's', commits: ['a b'], filesChanged: ['src/x.py'], assumptions: [], outOfScope: [], touchesUi: false, specRead };
-      case 'check': return ++checks === 1 ? { passed: false, failures: [{ check: 'test', output: 'boom' }] } : { passed: true, failures: [] };
+      case 'check': return ++checks === 1 ? checkReply({ failures: [{ check: 'test', output: 'boom' }] }) : checkReply();
       case 'scan': return { scanned: true, hits: [] };
       case 'review': return { issueRead: true, verdict: 'pass', findings: [] };
       case 'ship': return { ok: true, prNumber: 101, url: 'u' };

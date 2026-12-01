@@ -1,6 +1,7 @@
 'use strict';
 // #105 T4: decide-or-block classification of questions. Black box against workflows/next-task-engine.js:
 // `classifyQuestion` through the test export hook, everything else through engine runs with stub agents.
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -66,7 +67,11 @@ async function run(args, opts = {}) {
         skipped: [],
       };
     }
-    if (l.startsWith('claim check')) return { claimPresent: true };
+    if (l.startsWith('claim check')) return {
+      issueOpen: true, issueLabels: opts.labels || ['risk:high'], lastBlockedAt: null, additionalCloses: [],
+      ...(opts.reuse ? { prNumber: n + 100, prLabels: [] } : {}),
+      claims: [{ commentId: 10 + n, claimId: args.claimId, createdAt: '2026-01-01T00:00:05Z' }],
+    };
     if (l.startsWith('claim')) return { taken: false, claims: [{ commentId: 10 + n, claimId: args.claimId, createdAt: '2026-01-01T00:00:05Z' }], labels: opts.labels || ['risk:high'], specPath: '', introducedBy: false };
     if (l.startsWith('release')) return { ok: true };
     if (l.startsWith('integrate')) return { ok: true, integrationSha: 'abc1234def', merged: ['a', 'b'] };
@@ -82,10 +87,10 @@ async function run(args, opts = {}) {
     if (l.startsWith('implement') || l.startsWith('fix')) return { status: 'done', summary: 's', commits: ['a b'], filesChanged: ['src/x.js'], assumptions: [], outOfScope: [], touchesUi: false, specRead: 'docs/specs/a.md', questions: [] };
     if (l.startsWith('check')) {
       const c = calls.filter((x) => x.l.startsWith('check')).length;
-      if (opts.checkFirstFails && c === 1) return { passed: false, failures: [{ check: 'test', output: 'boom' }] };
-      return { passed: true, failures: [] };
+      if (opts.checkFirstFails && c === 1) return checkReply({ failures: [{ check: 'test', output: 'boom' }] });
+      return checkReply();
     }
-    if (l.startsWith('verify')) return { ran: true, mode: 'http', steps: [], notes: '' };
+    if (l.startsWith('verify')) return { ran: true, mode: 'http', steps: [], notes: '', head: 'a'.repeat(40) };
     if (l.startsWith('scan')) return { scanned: true, hits: [], changedFiles: changed, files: changed };
     if (l.startsWith('review')) {
       const k = calls.filter((x) => x.l.startsWith('review')).length - 1;
@@ -124,7 +129,7 @@ async function capture() {
   const once = () => { let k = 0; return () => (k++ === 0 ? { verdict: 'changes', findings: [{ severity: 'warning', file: 'tests/a.test.cjs', line: 1, problem: 'p', fix: 'f' }] } : { verdict: 'pass', findings: [] }); };
   const { calls } = await run(
     { ...BASE, issues: [1] },
-    { qaFiles, labels: ['risk:high'], checkFirstFails: true, review: once(), parents: () => [{ issue: 8, prNumber: 80, branch: 'feat/8-p', inRun: false }, { issue: 9, prNumber: 90, branch: 'feat/9-p', inRun: false }] },
+    { qaFiles, labels: ['risk:high'], checkFirstFails: true, review: once(), parents: () => [{ issue: 8, prNumber: 80, branch: 'feat/8-p', headRepo: 'o/r', risk: 'low', inRun: false }, { issue: 9, prNumber: 90, branch: 'feat/9-p', headRepo: 'o/r', risk: 'low', inRun: false }] },
   );
   captured = {};
   for (const s of STAGES) {
@@ -365,8 +370,8 @@ test('T4.22 a resumed run does not append a line already in ## Decisions', async
 // T4.23
 test('T4.23 decisions:review is added again only when the run took a new decision', async () => {
   const q = clear({ text: 'Which name?', recommended: 'OPT-ALPHA', reason: 'because one' });
-  const fresh = await run(withNt({ onQuestion: 'decide' }), { body: 'spec docs/specs/a.md\n## Decisions\n- 2026-11-01 decided by run: other -> x (y)', plans: [planWith([q])] });
-  const resumed = await run(withNt({ onQuestion: 'decide' }), { body: 'spec docs/specs/a.md\n## Decisions\n' + LINE1, plans: [planWith([q])] });
+  const fresh = await run(withNt({ onQuestion: 'decide' }), { reuse: true, body: 'spec docs/specs/a.md\n## Decisions\n- 2026-11-01 decided by run: other -> x (y)', plans: [planWith([q])] });
+  const resumed = await run(withNt({ onQuestion: 'decide' }), { reuse: true, body: 'spec docs/specs/a.md\n## Decisions\n' + LINE1, plans: [planWith([q])] });
   assert.ok(occurrences(fresh.calls, 'decisions:review') >= 1, 'a new decision adds the label');
   assert.ok(occurrences(resumed.calls, 'decisions:review') < occurrences(fresh.calls, 'decisions:review'), 'no new decision, no label');
 });

@@ -1,5 +1,6 @@
 'use strict';
 
+const { checkReply } = require('./check-reply.cjs');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -27,7 +28,10 @@ async function run({ diff = '', plannedFile = 'src/x.js', ghCli = false, review 
   const calls = [];
   const agent = async (prompt, { label, agentType }) => {
     calls.push({ label, agentType, prompt });
-    if (label.startsWith('claim check')) return { claimPresent: true };
+    if (label.startsWith('claim check')) return {
+      issueOpen: true, issueLabels: [], lastBlockedAt: null, additionalCloses: [],
+      claims: [{ commentId: 1, claimId: 'C-me', createdAt: '2026-01-01T00:00:05Z' }],
+    };
     switch (label.split(' ')[0]) {
       case 'select':
         return { issues: [{ number: 135, title: 'Regression', labels: [], body: '', dependsOn: [] }], skipped: [] };
@@ -51,7 +55,7 @@ async function run({ diff = '', plannedFile = 'src/x.js', ghCli = false, review 
           assumptions: [], outOfScope: [], touchesUi: false, specRead: 'none',
         };
       case 'check':
-        return { passed: true, failures: [] };
+        return checkReply();
       case 'scan': {
         const { scanWeakenedChecks, checkConfigGlobs } = await helpers();
         return { scanned: true, hits: scanWeakenedChecks(diff, checkConfigGlobs(config.checks)) };

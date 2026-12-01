@@ -1,5 +1,6 @@
 'use strict';
 // Pre-release review of Wave 5 (epic #162): regressions found after the six issues merged.
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -33,7 +34,10 @@ async function resumedRun(body) {
     if (label === 'select issues') {
       return { issues: [{ number: 1, title: 'Issue 1', labels, dependsOn: [], parents: [], body }], skipped: [] };
     }
-    if (label.startsWith('claim check')) return { claimPresent: true };
+    if (label.startsWith('claim check')) return {
+      issueOpen: true, issueLabels: labels, lastBlockedAt: null, additionalCloses: [],
+      claims: [{ commentId: 11, claimId: args.claimId, createdAt: '2026-01-01T00:00:05Z' }],
+    };
     if (stage === 'claim') {
       return { taken: false, claims: [{ commentId: 11, claimId: 'C-me', createdAt: new Date().toISOString() }], labels, specPath: '', introducedBy: false };
     }
@@ -41,7 +45,7 @@ async function resumedRun(body) {
     if (stage === 'implement' || stage === 'fix') {
       return { status: 'done', summary: 'Implemented', commits: ['abc feat: x'], filesChanged: files, assumptions: [], outOfScope: [], touchesUi: false, specRead: 'docs/specs/a.md', questions: [] };
     }
-    if (stage === 'check') return { passed: true, failures: [] };
+    if (stage === 'check') return checkReply();
     if (stage === 'scan') return { scanned: true, hits: [], changedFiles: files, files };
     if (stage === 'review') return { issueRead: true, verdict: 'pass', findings: [] };
     if (stage === 'ship') return { ok: true, prNumber: 101, url: 'https://github.com/o/r/pull/101', mergeState: 'clean' };

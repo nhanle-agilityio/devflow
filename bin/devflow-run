@@ -6,10 +6,12 @@
 //        devflow-run branch --locate --issue <n> --name <branch> --from <ref> [--prefix <prefix>]
 //        devflow-run worktree reserve|release --path <absolute path>
 //        devflow-run worktree launch --path <path> --branch <branch> --lane <n> --issues <n,...> [--plugin-dir <dir>]
+//        devflow-run merge --issue <n> --ref <ref>
+//        devflow-run baseline --save --branch <branch>
 //        devflow-run restore --to <branch>
 //        devflow-run commit < payload.json   (paths may be absolute under the repository root; optional testLock
 //                                             names a lock held during the red check)
-//        devflow-run push --branch <branch> [--remote origin] [--expected-remote-head <sha> --retry-commit <sha>]
+//        devflow-run push --branch <branch> [--remote origin] [--head <sha>] [--expected-remote-head <sha> --retry-commit <sha>]
 //        devflow-run pr-body [--template <path>] < payload.json
 //        devflow-run lock acquire --name <name> [--wait <seconds>]
 //        devflow-run lock release --name <name>
@@ -18,7 +20,7 @@
 // Prints one JSON object. Exit 1 means the operation could not run.
 
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -72,7 +74,12 @@ function runCheck({ name, run: command, timeoutSeconds = DEFAULT_TIMEOUT }, cwd)
       }, Math.max(1, Math.min(deadline - performance.now(), 2 ** 31 - 1)));
     }
     scheduleTimeout();
-    child.once('error', reject);
+    child.once('error', (error) => {
+      if (['EACCES', 'EPERM', 'ENOENT'].includes(error.code)) {
+        error.requirement = { code: error.code, detail: `Cannot start check shell: ${error.message}` };
+      }
+      reject(error);
+    });
     child.once('close', (exitCode) => {
       clearTimeout(timer);
       if (tail.at(-1) === '') tail.pop();
@@ -255,6 +262,97 @@ function runWorktree([action, ...args]) {
   return { ok: true, launched: true, output };
 }
 
+function gitPath(name) {
+  return path.resolve(git('rev-parse', '--git-path', name).trimEnd());
+}
+
+function gitState(name) {
+  try {
+    return fs.readFileSync(gitPath(name), 'utf8');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  }
+}
+
+function currentBranch() {
+  return gitResult('symbolic-ref', '--quiet', 'HEAD').stdout.trimEnd();
+}
+
+function assertCleanForMerge() {
+  const worktree = git('rev-parse', '--show-toplevel').trimEnd();
+  if (gitState('MERGE_HEAD') !== null) throw new Error(`A merge is already in progress in ${worktree}`);
+  if (dirtyFiles().length) throw new Error(`The working tree has uncommitted changes: ${worktree}`);
+}
+
+const MERGE_RECORD = 'devflow-merge-start';
+
+function mergeHeadIdentity() {
+  const { ino, birthtimeMs, mtimeMs } = fs.statSync(gitPath('MERGE_HEAD'));
+  return `${ino}:${birthtimeMs}:${mtimeMs}`;
+}
+
+function mergeFromClean(issue, target, options) {
+  assertCleanForMerge();
+  const record = gitPath(MERGE_RECORD);
+  const start = { issue, branch: currentBranch(), head: commitFor('HEAD'), target, nonce: randomUUID() };
+  const marker = '# devflow-merge ' + start.nonce;
+  fs.writeFileSync(record, JSON.stringify(start));
+  try {
+    // Git records the invocation marker in MERGE_MSG even if this process dies before it can record MERGE_HEAD.
+    return gitResult('-c', 'merge.autostash=false', '-c', 'rerere.enabled=false', '-c', 'core.commentString=#',
+      '-c', 'core.commentChar=#', 'merge', ...options, '--cleanup=strip', '-m', "Merge commit '" + target + "'\n\n" + marker, target);
+  } finally {
+    if (gitState('MERGE_HEAD') === null) {
+      fs.unlinkSync(record);
+    } else {
+      const message = gitState('MERGE_MSG');
+      if (!message?.split('\n').includes(marker)) {
+        throw new Error(`Cannot verify the merge in ${git('rev-parse', '--show-toplevel').trimEnd()}`);
+      }
+      const updated = `${record}.tmp`;
+      fs.writeFileSync(updated, JSON.stringify({ ...start, mergeHead: mergeHeadIdentity() }));
+      fs.renameSync(updated, record);
+      fs.writeFileSync(gitPath('MERGE_MSG'), message.replace('\n\n' + marker + '\n', '\n'));
+    }
+  }
+}
+
+function runMerge(args) {
+  const { issue, ref } = optionsFor(args, ['issue', 'ref']);
+  if (!/^[1-9]\d*$/.test(issue ?? '')) throw new Error('Expected a positive issue number');
+  const branch = currentBranch().replace(/^refs\/heads\//, '');
+  if (protectedMatcher(readConfig(CONFIG_PATH))(checkRefName(branch))) throw new Error(`Refusing protected branch ${branch}`);
+  const target = ref && commitFor(ref);
+  if (!target) return { ok: false, missingRef: ref, error: `Merge ref does not exist: ${ref}` };
+  const result = mergeFromClean(issue, target, ['--no-edit']);
+  const conflicts = conflictFiles();
+  if (result.status !== 0 && !conflicts.length) throw new Error(result.stderr.trim() || 'Merge failed');
+  return { ok: result.status === 0, head: commitFor('HEAD'), conflicts };
+}
+
+function conflictFiles() {
+  return git('diff', '--name-only', '--diff-filter=U', '-z').split('\0').filter(Boolean);
+}
+
+function baselineRef(branch) {
+  return `refs/devflow/integration/${branch}`;
+}
+
+function runBaseline(args) {
+  const { branch, save } = optionsFor(args, ['branch'], ['save']);
+  checkRefName(branch);
+  if (!save || currentBranch() !== `refs/heads/${branch}`) throw new Error('Expected --save and the current branch');
+  if (protectedMatcher(readConfig(CONFIG_PATH))(branch)) throw new Error(`Refusing protected branch ${branch}`);
+  assertCleanForMerge();
+  const baselineSha = commitFor('HEAD');
+  // Create once. A resumed branch must never replace the parent-only ref with its child tip.
+  if (commitFor(baselineRef(branch)) !== baselineSha) {
+    git('update-ref', baselineRef(branch), baselineSha, '0'.repeat(baselineSha.length));
+  }
+  return { ok: true, baselineSha };
+}
+
 function runBranch(args) {
   const options = optionsFor(args, ['issue', 'name', 'from', 'parents', 'remote', 'prefix'], ['require-existing', 'locate']);
   const protectedName = protectedMatcher(readConfig(CONFIG_PATH));
@@ -272,7 +370,7 @@ function runBranch(args) {
   const parents = options.parents === undefined ? [] : options.parents.split(',').map((parent) => checkRefName(parent));
   const prefix = options.prefix ?? (/^[^/]+\//.test(branch) ? `${branch.split('/')[0]}/${issue}-` : '');
   if (prefix) checkRefName(`${prefix}probe`);
-  if (!options.locate && dirtyFiles().length) throw new Error('The working tree has uncommitted changes');
+  if (!options.locate) assertCleanForMerge();
 
   // Use an explicit fetch destination so a custom fetch refspec cannot write a local branch.
   git('remote', 'get-url', remote);
@@ -328,18 +426,27 @@ function runBranch(args) {
   if (local) git('switch', '--no-guess', '--', branch);
   else if (tracking) git('switch', '-c', branch, '--track', remoteRef(branch));
   else git('switch', '--no-track', '-c', branch, start);
-  if (remoteAhead) git('-c', 'merge.autostash=false', 'merge', '--ff-only', tracking);
+  if (remoteAhead) {
+    const fastForward = mergeFromClean(issue, tracking, ['--ff-only']);
+    if (fastForward.status !== 0) throw new Error(fastForward.stderr.trim() || 'Fast-forward failed');
+  }
+  const saved = commitFor(baselineRef(branch));
+  const baselineSha = action === 'resumed' && saved && gitResult('merge-base', '--is-ancestor', saved, 'HEAD').status === 0
+    ? saved : null;
   const commits = action === 'resumed' ? ownCommits(git('rev-parse', 'HEAD').trim()) : [];
   const conflicts = [];
   for (const [index, parent] of parents.entries()) {
-    const merge = gitResult('-c', 'merge.autostash=false', '-c', 'rerere.enabled=false', 'merge', '--no-edit', parentCommits[index]);
+    const merge = mergeFromClean(issue, parentCommits[index], ['--no-edit']);
     if (merge.status === 0) continue;
-    const files = git('diff', '--name-only', '--diff-filter=U', '-z').split('\0').filter(Boolean);
-    if (commitFor('MERGE_HEAD')) git('merge', '--abort');
+    const files = conflictFiles();
+    if (gitState('MERGE_HEAD') !== null) {
+      git('merge', '--abort');
+      fs.unlinkSync(gitPath(MERGE_RECORD));
+    }
     if (!files.length) throw new Error(merge.stderr.trim() || `Could not merge ${remote}/${parent}`);
     conflicts.push({ parent, files });
   }
-  return { ok: true, branch, action, head: git('rev-parse', 'HEAD').trim(), commits, conflicts };
+  return { ok: true, branch, action, head: commitFor('HEAD'), commits, conflicts, ...(baselineSha ? { baselineSha } : {}) };
 }
 
 function runRestore(args) {
@@ -347,6 +454,9 @@ function runRestore(args) {
   protectedMatcher(readConfig(CONFIG_PATH));
   const branch = checkRefName(to);
   const files = dirtyFiles();
+  if (gitState('MERGE_HEAD') !== null) {
+    return { ok: true, restored: false, reason: `merge in progress in ${git('rev-parse', '--show-toplevel').trimEnd()}`, files };
+  }
   if (files.length) return { ok: true, restored: false, reason: 'uncommitted changes', files };
   // Switching to a protected branch changes the checkout only and never writes that branch ref.
   git('switch', '--no-guess', '--', branch);
@@ -354,7 +464,7 @@ function runRestore(args) {
 }
 
 function runPush(args) {
-  const options = optionsFor(args, ['branch', 'remote', 'expected-remote-head', 'retry-commit']);
+  const options = optionsFor(args, ['branch', 'remote', 'head', 'expected-remote-head', 'retry-commit']);
   const protectedName = protectedMatcher(readConfig(CONFIG_PATH));
   const branch = checkRefName(options.branch);
   const remote = options.remote ?? 'origin';
@@ -385,6 +495,12 @@ function runPush(args) {
       if (actual !== `${expected}\t${ref}`) return { ok: true, branch, remote, pushed: false };
       throw new Error(push.stderr.trim() || 'git push failed');
     }
+  } else if (options.head !== undefined) {
+    if (commitFor('HEAD') !== options.head) throw new Error('The checked commit is no longer HEAD');
+    git('push', '--no-follow-tags', '--', remote, `${options.head}^{commit}:${ref}`);
+    // A SHA source has no local ref for Git's -u to associate, even though the feature branch still exists.
+    git('config', '--local', '--replace-all', `branch.${branch}.remote`, remote);
+    git('config', '--local', '--replace-all', `branch.${branch}.merge`, ref);
   } else {
     git('push', '-u', '--no-follow-tags', '--', remote, `${ref}:${ref}`);
   }
@@ -599,6 +715,75 @@ async function runLockedCheck(check) {
   return lock ? { ...result, lock } : result;
 }
 
+function saveMerge(worktree, issuesMatch, message, mergeHead) {
+  let recoveryPath;
+  try {
+    const start = JSON.parse(gitState(MERGE_RECORD));
+    const ownsMerge = start?.mergeHead
+      ? start.mergeHead === mergeHeadIdentity()
+      : typeof start?.nonce === 'string' && start.nonce.length > 0 &&
+        gitState('MERGE_MSG')?.split('\n').includes('# devflow-merge ' + start.nonce);
+    if (!ownsMerge || !issuesMatch(start.issue) || start.head !== commitFor('HEAD') ||
+        start.head !== commitFor('ORIG_HEAD') || start.branch !== currentBranch() || start.target !== mergeHead.trim()) {
+      throw new Error('MERGE_HEAD does not match a Devflow merge started in this worktree');
+    }
+    const recoveryDir = path.resolve(git('rev-parse', '--git-common-dir').trimEnd(), 'devflow-recovery');
+    fs.mkdirSync(recoveryDir, { recursive: true, mode: 0o700 });
+    recoveryPath = fs.mkdtempSync(path.join(recoveryDir, `issue-${start.issue}-`));
+    fs.copyFileSync(gitPath('index'), path.join(recoveryPath, 'index'));
+    const sharedIndex = git('rev-parse', '--shared-index-path').trimEnd();
+    if (sharedIndex) fs.copyFileSync(sharedIndex, path.join(recoveryPath, path.basename(sharedIndex)));
+
+    const files = new Set(dirtyFiles());
+    const deleted = [];
+    for (const file of files) {
+      const source = path.join(worktree, file);
+      let stat;
+      try {
+        const parent = fs.realpathSync(path.dirname(source));
+        if (parent === path.dirname(source)) stat = fs.lstatSync(source);
+      } catch (error) {
+        if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+      }
+      if (!stat) {
+        deleted.push(file);
+        continue;
+      }
+      if (!stat.isFile() && !stat.isSymbolicLink()) throw new Error(`Cannot save worktree entry ${file}`);
+      const dest = path.join(recoveryPath, 'files', file);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.cpSync(source, dest, { verbatimSymlinks: true });
+    }
+
+    // Keep changed index blobs recoverable even after Git prunes unreachable objects.
+    const entries = git('ls-files', '--stage', '-z').split('\0');
+    const blobs = new Set();
+    for (const entry of entries) {
+      const tab = entry.indexOf('\t');
+      if (!files.has(entry.slice(tab + 1))) continue;
+      const [mode, oid] = entry.slice(0, tab).split(' ');
+      if (mode !== '160000' && !/^0+$/.test(oid)) blobs.add(oid);
+    }
+    if (blobs.size) {
+      const fd = fs.openSync(path.join(recoveryPath, 'index.pack'), 'wx');
+      try {
+        const packed = spawnSync('git', ['pack-objects', '--stdout'], {
+          input: [...blobs].join('\n') + '\n', stdio: ['pipe', fd, 'pipe'], encoding: 'utf8',
+        });
+        if (packed.error || packed.status !== 0) throw packed.error || new Error(packed.stderr.trim());
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    fs.writeFileSync(path.join(recoveryPath, 'merge.json'), JSON.stringify({
+      ...start, message, deleted, mergeMessage: gitState('MERGE_MSG'), mergeMode: gitState('MERGE_MODE'),
+    }, null, 2) + '\n');
+  } catch (error) {
+    throw new Error(`Could not save the merge in ${worktree}: ${error.message}`);
+  }
+  return recoveryPath;
+}
+
 function runPark(args) {
   const { issue, stage } = optionsFor(args, ['issue', 'stage']);
   if (!/^[1-9]\d*$/.test(issue ?? '') || !Number.isSafeInteger(Number(issue))) {
@@ -606,9 +791,44 @@ function runPark(args) {
   }
   if (!stage || !stage.trim()) throw new Error('Expected --stage');
   const message = `devflow #${issue} blocked at ${stage.trim()}`;
-  if (!git('status', '--porcelain').trim()) return { ok: true, stashed: false, message };
-  git('stash', 'push', '-u', '-m', message);
-  return { ok: true, stashed: true, message };
+  const mergeHead = gitState('MERGE_HEAD');
+  let recoveryPath;
+  if (mergeHead !== null) {
+    const worktree = fs.realpathSync(git('rev-parse', '--show-toplevel').trimEnd());
+    // Setup passes the lane's first issue, which may differ from the issue interrupted later in that lane.
+    recoveryPath = saveMerge(worktree, (started) => started === issue || stage.trim() === 'Setup', message, mergeHead);
+    try {
+      // Abort refuses unstaged edits to resolved files. Their contents and the index are already saved.
+      const unmerged = new Set(conflictFiles());
+      const unstaged = git('diff', '--name-only', '-z').split('\0').filter((file) => file && !unmerged.has(file));
+      if (unstaged.length) {
+        const restored = spawnSync('git', ['--literal-pathspecs', 'restore', '--worktree',
+          '--pathspec-from-file=-', '--pathspec-file-nul'], {
+          cwd: worktree, input: unstaged.join('\0') + '\0', encoding: 'utf8',
+        });
+        if (restored.error || restored.status !== 0) throw restored.error || new Error(restored.stderr.trim());
+      }
+      // A staged deletion can leave an untracked resolution in the way of restoring HEAD.
+      const deleted = git('diff', '--cached', '--no-renames', '--name-only', '--diff-filter=D', '-z', 'HEAD').split('\0').filter(Boolean);
+      if (deleted.length) {
+        const untracked = git('ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean);
+        for (const file of untracked) {
+          if (deleted.some((entry) => entry === file || entry.startsWith(file + '/') || file.startsWith(entry + '/'))) {
+            const copy = path.join(recoveryPath, 'files', file);
+            fs.lstatSync(copy); // Only clear a path that was saved.
+            fs.unlinkSync(path.join(worktree, file));
+          }
+        }
+      }
+      git('merge', '--abort');
+      fs.unlinkSync(gitPath(MERGE_RECORD));
+    } catch (error) {
+      throw new Error(`Could not finish parking the merge in ${worktree}. Recovery: ${recoveryPath}. ${error.message}`);
+    }
+  }
+  const stashed = dirtyFiles().length > 0;
+  if (stashed) git('stash', 'push', '-u', '-m', message);
+  return { ok: true, stashed, message, ...(recoveryPath ? { recoveryPath } : {}) };
 }
 
 async function main([subcommand, ...options]) {
@@ -616,6 +836,8 @@ async function main([subcommand, ...options]) {
   if (subcommand === 'lock') return runLock(options);
   if (subcommand === 'branch') return runBranch(options);
   if (subcommand === 'worktree') return runWorktree(options);
+  if (subcommand === 'merge') return runMerge(options);
+  if (subcommand === 'baseline') return runBaseline(options);
   if (subcommand === 'restore') return runRestore(options);
   if (subcommand === 'push') return runPush(options);
   if (subcommand === 'pr-body') return runPrBody(options);
@@ -641,14 +863,16 @@ async function main([subcommand, ...options]) {
     throw new Error('Expected --only as a comma-separated list of distinct 1-based check positions from the config');
   }
   const selected = positions.length ? checks.filter((_, index) => positions.includes(String(index + 1))) : checks;
+  const head = commitFor('HEAD');
   const results = [];
   for (const check of selected) results.push(await runLockedCheck(check));
-  return { ok: true, passed: results.every(({ exitCode, timedOut }) => exitCode === 0 && !timedOut), checks: results };
+  if (head !== commitFor('HEAD')) throw new Error('HEAD changed during the checks');
+  return { ok: true, passed: results.every(({ exitCode, timedOut }) => exitCode === 0 && !timedOut), checks: results, ...(head ? { head } : {}) };
 }
 
 main(process.argv.slice(2)).catch((error) => {
   process.exitCode = 1;
-  return { ok: false, error: error.message };
+  return { ok: false, error: error.message, ...(error.requirement ? { requirement: error.requirement } : {}) };
 }).then((result) => {
   if (!result.ok) process.exitCode = 1;
   process.stdout.write(JSON.stringify(result) + '\n');

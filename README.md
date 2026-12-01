@@ -86,6 +86,8 @@ For 3.6.0, run `/devflow:init --upgrade`. Reusable installs pin callers to `v3.6
 
 The Next column tells you what to do after each issue. The `devflow-claim` marker lets one run claim an issue at a time. The run can claim an unassigned issue or one assigned only to the authenticated user. See [run helpers](DESIGN.md#run-helpers) for `bin/devflow-run branch`, `bin/devflow-run check`, `bin/devflow-run restore`, and `bin/devflow-gh`.
 
+Ship confirms that the issue is open and the run owns the claim, then pushes the exact commit that passed all configured checks. If a resumed branch is missing, Devflow rechecks its original PR and issue before retrying. Work stays local when ownership is uncertain. An idle worktree can recover an interrupted merge when its Git state identifies the Devflow invocation. The run reports where it saved the index and resolution edits. Resumed PRs keep their stack until Devflow verifies the parent landings. A stacked PR waits for a human when any issue it carries or closes has high or unknown risk.
+
 ## Configuration
 
 | Key | What it controls |
