@@ -182,3 +182,203 @@ test('TC1 engine, scanner, and gate match the same globs', async () => {
     }
   }
 });
+
+// Reuse the post-merge Octokit fixture without registering its own tests.
+const gateFixture = fs.readFileSync(path.join(__dirname, 'gate-post-merge-163.test.cjs'), 'utf8').split(/^test\(/m)[0];
+const { branch, makePr, makeIssue, makeEnv, CONFIG, mutated } = new Function('require', `${gateFixture}
+return { branch, makePr, makeIssue, makeEnv, CONFIG, mutated };`)(require);
+
+const targetBase = 'integration';
+const stackLabel = 'workflow:stack';
+const gateConfig = (dryRun = false) => ({
+  ...CONFIG({ dryRun }), baseBranch: targetBase, labels: { stacked: stackLabel },
+});
+const onBase = (number, overrides) => makePr(number, { base: branch(targetBase), ...overrides });
+const greenParent = () => onBase(20, { body: 'Closes #11' });
+const landedParent = (overrides) => onBase(20, {
+  body: 'Closes #11', state: 'closed', merged: true, merged_at: '2026-01-01T00:00:00Z', ...overrides,
+});
+const directChild = (overrides) => makePr(21, {
+  base: branch('feat/20'), labels: [{ name: 'devflow' }, { name: stackLabel }, { name: 'keep-me' }],
+  body: 'Stacked on #20 (feat/20); it retargets to integration when that PR merges.', ...overrides,
+});
+
+async function runGate(env, config = gateConfig()) {
+  await gate({
+    github: env.github, context: env.context, core: env.core, config,
+    runGit: async (args) => { env.calls.push(['pushDelete', args]); },
+  });
+  assert.equal(env.messages.failed, null);
+}
+
+function closeEvent(env, parent, defaultBranch = targetBase) {
+  env.context.eventName = 'pull_request';
+  env.context.payload = { action: 'closed', repository: { default_branch: defaultBranch }, pull_request: parent };
+  env.github.rest.issues.listEvents = async () => ({ data: [] });
+  env.github.rest.issues.update = async (args) => { env.calls.push(['closeIssue', args]); };
+}
+
+function assertNoWrites(env) {
+  assert.deepEqual(mutated(env), []);
+  assert.deepEqual(env.argsFor('closeIssue'), []);
+  assert.deepEqual(env.argsFor('pushDelete'), []);
+}
+
+const dependencyExamples = [
+  ['hidden example', '<!--\nDepends on #50\n-->'],
+  ['inline example', 'For example, use Depends on #50 in the issue body.'],
+  ['standalone open issue', 'Depends on #50', { state: 'open' }, 'open'],
+  ['standalone closed issue', '  depends on #50\t\r\n', { state: 'closed' }],
+  ['standalone closed PR', 'Depends on #50', { state: 'closed', pull_request: {} }, 'closed'],
+];
+
+for (const [name, body, dependency = {}, held] of dependencyExamples) {
+  test(`TC3 candidate dependency parsing handles ${name}`, async () => {
+    const env = makeEnv({
+      prs: [greenParent()], green: ['sha20'],
+      issues: { 11: makeIssue(11, body), 50: makeIssue(50, '', dependency) },
+    });
+    await runGate(env, gateConfig(true));
+    assertNoWrites(env);
+    const row = env.summary.rows.find(([pr]) => pr === '#20');
+    if (held) assert.deepEqual(row, ['#20', 'skipped', `waits for dependency #50 (${held})`]);
+    else assert.equal(row[1], 'would merge');
+    if (name.endsWith('example')) assert.ok(!env.argsFor('issues.get').some(({ issue_number }) => issue_number === 50));
+  });
+}
+
+test('TC3 final recheck ignores examples and defers a newly visible open dependency', async () => {
+  for (const [body, action] of [
+    ['<!--\nDepends on #50\n-->\nExample: Depends on #50', 'would merge'],
+    ['Depends on #50', 'deferred'],
+  ]) {
+    const linked = makeIssue(11, '');
+    const env = makeEnv({
+      prs: [greenParent()], green: ['sha20'], issues: { 11: linked, 50: makeIssue(50, '') },
+    });
+    const listFiles = env.github.rest.pulls.listFiles;
+    env.github.rest.pulls.listFiles = (args) => {
+      linked.body = body;
+      return listFiles(args);
+    };
+    await runGate(env, gateConfig(true));
+    assertNoWrites(env);
+    const [, outcome, reason] = env.summary.rows.find(([pr]) => pr === '#20');
+    assert.equal(outcome, action, reason);
+    if (action === 'deferred') assert.equal(reason, 'waits for dependency #50 (open)');
+  }
+});
+
+const approvedEpic = () => makeIssue(10, '', { labels: [{ name: 'epic:approved' }] });
+
+test('TC3 auto-ready ignores examples and requires visible dependencies to be closed issues', async () => {
+  const parent = landedParent();
+  const issues = { 10: approvedEpic(), 11: makeIssue(11, 'Epic: #10', { state: 'closed' }) };
+  dependencyExamples.forEach(([, body, dependency], index) => {
+    const child = 30 + index;
+    const dep = 50 + index;
+    issues[child] = makeIssue(child, `Epic: #10\nDepends on #11\n${body.replaceAll('#50', `#${dep}`)}`);
+    issues[dep] = makeIssue(dep, '', dependency);
+  });
+  const env = makeEnv({ prs: [parent], issues });
+  closeEvent(env, parent);
+  await runGate(env);
+  assert.deepEqual(env.argsFor('addLabels').map(({ issue_number }) => issue_number), [30, 31, 33]);
+});
+
+test('TC3 normal dry-run auto-ready rejects a PR named by a projected closure', async () => {
+  const parent = onBase(20, { body: 'Closes #11 and closes #50' });
+  const env = makeEnv({ prs: [parent], green: ['sha20'], issues: {
+    10: approvedEpic(), 11: makeIssue(11, 'Epic: #10'),
+    12: makeIssue(12, 'Epic: #10\nDepends on #11'),
+    13: makeIssue(13, 'Epic: #10\nDepends on #50'),
+    50: makeIssue(50, '', { state: 'closed', pull_request: {} }),
+  } });
+  await runGate(env, gateConfig(true));
+  assertNoWrites(env);
+  assert.match(env.messages.info.join('\n'), /#12: would add agent:ready/);
+  assert.doesNotMatch(env.messages.info.join('\n'), /#13: would add agent:ready/);
+});
+
+test('TC4 normal dry run lists the child retarget in the summary without writes', async () => {
+  const child = directChild();
+  const env = makeEnv({ prs: [greenParent(), child], green: ['sha20'] });
+  await runGate(env, gateConfig(true));
+  assertNoWrites(env);
+  assert.equal(child.base.ref, 'feat/20');
+  assert.equal(env.summary.rows.find(([pr]) => pr === '#20')[1], 'would merge');
+  assert.match(JSON.stringify([env.summary.text, env.summary.rows]), /would retarget[^\n]*#21/i);
+});
+
+test('TC4 non-default-base post-merge dry run previews closure, readiness, and retarget without writes', async () => {
+  const parent = landedParent();
+  const child = directChild();
+  const linked = makeIssue(11, 'Epic: #10', { created_at: '2025-12-31T00:00:00Z' });
+  const env = makeEnv({ prs: [parent, child], issues: {
+    10: approvedEpic(), 11: linked, 12: makeIssue(12, 'Epic: #10\nDepends on #11'),
+  } });
+  closeEvent(env, parent, 'main');
+  await runGate(env, gateConfig(true));
+  assertNoWrites(env);
+  assert.equal(linked.state, 'open');
+  assert.equal(child.base.ref, 'feat/20');
+  assert.ok(env.summary.text.includes('Would close: #11'));
+  assert.ok(env.summary.text.includes('Would ready: #12'));
+  assert.ok(env.summary.text.includes('Would retarget: #21'));
+});
+
+for (const event of ['normal merge', 'post-merge']) {
+  test(`TC5 gate ${event} retarget clears only the configured stack label after verifying the parent`, async () => {
+    const parent = event === 'post-merge' ? landedParent() : greenParent();
+    const child = directChild();
+    const env = makeEnv({ prs: [parent, child], green: ['sha20'] });
+    if (event === 'post-merge') closeEvent(env, parent);
+    else env.github.rest.pulls.merge = async () => {
+      Object.assign(parent, landedParent());
+      return { data: { merged: true } };
+    };
+    const removeLabel = env.github.rest.issues.removeLabel;
+    env.github.rest.issues.removeLabel = async (args) => {
+      await removeLabel(args);
+      child.labels = child.labels.filter(({ name }) => name !== args.name);
+    };
+    await runGate(env);
+    assert.equal(child.base.ref, targetBase);
+    assert.deepEqual(env.argsFor('removeLabel'), [{ owner: 'o', repo: 'r', issue_number: 21, name: stackLabel }]);
+    assert.deepEqual(child.labels.map(({ name }) => name), ['devflow', 'keep-me']);
+    const operations = env.calls.map(([name]) => name);
+    assert.ok(operations.indexOf('pulls.update') < operations.indexOf('removeLabel'));
+    const landingRead = env.calls.findIndex(([name, args], index) =>
+      name === 'pulls.get' && args.pull_number === 20 && index > operations.indexOf('pulls.update'));
+    assert.ok(landingRead > -1 && landingRead < operations.indexOf('removeLabel'));
+  });
+}
+
+test('TC5 gate retarget preserves the label for open or unverified integrated parents', async () => {
+  for (const [other, suffix] of [
+    [onBase(22), 'merged into this branch at abc123.'],
+    [landedParent({ number: 22, base: branch('other') }), 'integrated into this branch.'],
+  ]) {
+    const parent = landedParent();
+    const child = directChild({ body: `Stacked on #20 (feat/20) and #22 (feat/22); ${suffix}` });
+    const env = makeEnv({ prs: [parent, child, other] });
+    closeEvent(env, parent);
+    await runGate(env);
+    assert.equal(child.base.ref, targetBase);
+    assert.ok(env.argsFor('pulls.get').some(({ pull_number }) => pull_number === 22));
+    assert.deepEqual(env.argsFor('removeLabel'), []);
+    assert.ok(child.labels.some(({ name }) => name === stackLabel));
+  }
+});
+
+test('TC5 Sync reconciles an already-retargeted PR and preserves unresolved integrated stacks', () => {
+  const sync = fs.readFileSync(path.join(root, 'skills', 'sync', 'SKILL.md'), 'utf8');
+  const retarget = sync.split('## 1. Retarget')[1].split('## 1b.')[0];
+  assert.match(retarget, /already targets `baseBranch`/i);
+  assert.match(retarget, /`Stacked on #<pr> \(<branch>\)`/);
+  assert.match(retarget, /`pull_request_read`.*`get`/);
+  assert.match(retarget, /`merged_at`.*`baseBranch`.*repository/i);
+  assert.match(retarget, /remove only `labels\.stacked`/i);
+  assert.match(retarget, /integrated stack.*every recorded parent/i);
+  assert.match(retarget, /preserve `labels\.stacked`.*open.*cannot be verified/i);
+});

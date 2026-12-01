@@ -424,7 +424,7 @@ test('a per-PR error does not stop the run', async () => {
 test('open dependency of the linked issue is skipped', async () => {
   const env = makeEnv({
     prs: [makePr(1)],
-    issues: { 101: { state: 'open', body: 'Depends on #50 and depends on #51' }, 50: { state: 'closed' }, 51: { state: 'open' } },
+    issues: { 101: { state: 'open', body: 'Depends on #50\ndepends on #51' }, 50: { state: 'closed' }, 51: { state: 'open' } },
     ...green(1),
   });
   await run(env, CONFIG());
@@ -437,7 +437,7 @@ test('open dependency of the linked issue is skipped', async () => {
 test('all dependencies closed: merges', async () => {
   const env = makeEnv({
     prs: [makePr(1)],
-    issues: { 101: { state: 'open', body: 'Depends on #50, Depends on #51' }, 50: { state: 'closed' }, 51: { state: 'closed' } },
+    issues: { 101: { state: 'open', body: 'Depends on #50\nDepends on #51' }, 50: { state: 'closed' }, 51: { state: 'closed' } },
     ...green(1),
   });
   await run(env, CONFIG());
