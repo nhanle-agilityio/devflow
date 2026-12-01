@@ -40,7 +40,14 @@ test('SA1.1 init and upgrade route both install modes to the deployed refs', () 
   assert.match(upgrade, /project config PR first/i);
   assert.match(upgrade, /one PR when the branches match/i);
   for (const file of runners) {
-    assert.match(read(file), /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/, file);
+    const yaml = read(file);
+    const checkout = /^\s*ref: \$\{\{ (github\.event_name[^\n]+) \}\}$/m.exec(yaml);
+    assert.ok(checkout, file);
+    const ref = new Function('github', `return ${checkout[1]}`);
+    const event = { repository: { default_branch: 'main' } };
+    assert.equal(ref({ event_name: 'pull_request', event }), 'main', file);
+    assert.equal(ref({ event_name: 'schedule', event }), '', file);
+    assert.match(yaml, /persist-credentials: false/, file);
   }
 });
 
@@ -114,7 +121,7 @@ test('SA4.2 Sync preserves other holds, ambiguous legacy records and unknown mer
   assert.match(reconcile, /devflow-questions/);
 });
 
-test('SA4 gate records label-event ownership without claiming a pre-existing issue block', async () => {
+test('SA4 gate records the exact PR label event and preserves all linked issue labels', async () => {
   const fixture = read('tests/merge-gate.test.cjs').split(/^test\(/m)[0];
   const { makePr, makeEnv, CONFIG, run } = new Function('require', fixture +
     '\nreturn { makePr, makeEnv, CONFIG, run };')(require);
@@ -128,16 +135,16 @@ test('SA4 gate records label-event ownership without claiming a pre-existing iss
   issues.addLabels = async (args) => {
     await add(args);
     events.set(args.issue_number, [
-      { id: 1000 + args.issue_number, event: 'labeled', label: { name: args.labels[0] }, actor: { login: 'gate' } },
+      { id: 1000 + args.issue_number, event: 'labeled', label: { name: args.labels[0] }, actor: { id: 1 } },
     ]);
   };
   issues.listEvents = async ({ issue_number }) => ({ data: events.get(issue_number) || [] });
 
   await run(env, CONFIG());
-  assert.deepEqual(env.names('addLabels').map(([, args]) => args.issue_number), [1, 102]);
-  const ownership = /<!-- devflow-gate:conflict-labels (.+) -->/.exec(env.comments[0].body);
-  assert.ok(ownership, 'the gate records the exact label events that it created');
-  assert.deepEqual(JSON.parse(ownership[1]), { label: 'agent:blocked', events: { 1: 1001, 102: 1102 } });
+  assert.deepEqual(env.names('addLabels').map(([, args]) => args.issue_number), [1]);
+  assert.deepEqual(env.names('removeLabel'), []);
+  assert.match(env.comments[0].body, /^<!-- devflow-gate:conflict event=1001 -->/);
+  assert.ok(env.comments[0].user.id, 'the recorded event has a verifiable gate author');
 });
 
 test('SA5.1 closed unmerged review work resets once and dispatches with auto-ready off', () => {
@@ -239,6 +246,16 @@ test('SA7.1 isolated setup finds an idle worktree by branch ref and keeps its un
   assert.equal(invoke(worktree, []).head, head);
   assert.equal(git('-C', worktree, 'rev-parse', 'HEAD'), head);
 
+  git('switch', '-c', 'fix/19-parent');
+  git('commit', '--allow-empty', '-m', 'fix(#21): work now contained in the parent');
+  git('branch', 'fix/21-a-superseded');
+  git('push', 'origin', 'fix/19-parent');
+  git('switch', 'integration');
+  assert.deepEqual(invoke(cwd, locate).candidates, ['fix/21-a-superseded', 'fix/21-original-title']);
+  const afterParent = invoke(cwd, [...locate, '--from', 'origin/fix/19-parent', '--parents', 'fix/19-parent']);
+  assert.equal(afterParent.branch, found.branch);
+  assert.equal(afterParent.worktree, worktree);
+
   const setup = section(skill('next-task'), '## 2b. Isolated mode');
   assert.match(setup, /branch --locate/);
   assert.match(setup, /working[^\n]*cwd[^\n]*defer/i);
@@ -310,4 +327,130 @@ test('SA9.1 both Sync modes re-read every linked issue immediately before every 
   assert.match(section(sync, '## 2. Update when behind'), /head-write check[^\n]*update_pull_request_branch/i);
   assert.match(section(sync, '## 3. Conflicts'), /checks[^\n]*\n[^\n]*head-write check[^\n]*push/i);
   assert.match(section(sync, '## 4. Review'), /checks[^\n]*head-write check[^\n]*push/i);
+});
+
+test('SA4 Sync can recover a pending gate record and preserves a later relabel', () => {
+  const reconcile = section(skill('sync'), '## 1b. Reconcile gate conflict holds');
+  assert.match(reconcile, /pending-after=<id> label=<encoded-label>/);
+  assert.match(reconcile, /first matching label transition after the baseline[^\n]*latest/i);
+  assert.match(reconcile, /later relabel[^\n]*independent/i);
+});
+
+test('SA7 setup checks a merge in the current linked worktree before requiring cleanliness', () => {
+  const nextTask = skill('next-task');
+  const setup = section(nextTask, '## 2b. Isolated mode');
+  assert.match(section(nextTask, '## 1. Preflight'), /linked worktree[^\n]*step 2b/);
+  assert.match(setup, /current linked worktree[^\n]*park --issue[^\n]*active merge/i);
+  assert.match(setup, /enforce cleanliness after parking[^\n]*MERGE_HEAD/i);
+});
+
+test('SA1 Doctor checks deployed review parity before the first split-base review', () => {
+  const templates = skill('doctor').split('2. **Templates.**')[1].split('3. **GitHub access.**')[0];
+  assert.match(templates, /review\.github[^\n]*claude-code-review\.yml[^\n]*both remote refs/i);
+  assert.match(templates, /missing or differing[^\n]*before[^\n]*sample review/i);
+});
+
+test('SA7 isolated lookup shares the engine parent exclusions and pins the selected branch', async () => {
+  const fixture = read('tests/engine.test.cjs').split(/^test\(/m)[0];
+  const { run, BASE } = new Function('require', '__dirname', `${fixture}\nreturn { run, BASE };`)(require, __dirname);
+  const parent = { issue: 19, prNumber: 70, branch: 'fix/19-parent', inRun: false };
+  const args = { ...BASE, config: { ...BASE.config, baseBranch: 'integration' }, issues: [21], isolated: true };
+  const plan = await run({ ...args, planIsolated: true }, { parents: [parent] });
+  const unavailable = await run({ ...args, planIsolated: true }, { agentResult: () => null });
+  assert.deepEqual(unavailable.rep.issues, []);
+  assert.match(unavailable.rep.skipped[0].reason, /selection agent failed/);
+  assert.deepEqual(plan.calls.map(({ l }) => l), ['select issues']);
+  assert.deepEqual(plan.rep.issues, [{
+    number: 21, branch: 'feat/21-t21', from: 'origin/fix/19-parent', parents: 'fix/19-parent', prefix: 'feat/21-',
+    requireExisting: false,
+  }]);
+  const pinned = await run({ ...args, isolatedBranches: { 21: { branch: 'feat/21-real', exists: true } } }, { parents: [parent] });
+  const branch = pinned.calls.find(({ l }) => l === 'branch #21').prompt;
+  assert.match(branch, /--name feat\/21-real --remote origin --require-existing --from origin\/fix\/19-parent --parents fix\/19-parent/);
+  assert.doesNotMatch(branch, /--prefix feat\/21-/);
+  const changed = await run({ ...args, isolatedBranches: { 21: { branch: 'feat/21-real', exists: true } } }, { resumeBranch: 'feat/21-replacement' });
+  assert.deepEqual(changed.calls.map(({ l }) => l), ['select issues']);
+  assert.match(changed.rep[0].reason, /resume branch changed/i);
+});
+
+test('SA7 setup reserves a paused lane before writes and launches kept worktrees from their own directory', (t) => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'devflow-worktree-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(tmp, 'repo');
+  const worktree = path.join(repo, '.worktrees', 'old lane');
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  fs.mkdirSync(repo);
+  git('init', '-b', 'integration');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'base');
+  git('worktree', 'add', '-b', 'fix/21-kept', worktree);
+  const first = '11111111-1111-1111-1111-111111111111';
+  const second = '22222222-2222-2222-2222-222222222222';
+  fs.mkdirSync(path.join(worktree, 'subdir'));
+  fs.writeFileSync(path.join(tmp, 'claude'), `#!${process.execPath}
+    const args = process.argv.slice(2);
+    if (args.join(' ') === 'agents --json') {
+      console.log(process.env.DEVFLOW_TEST_SESSIONS);
+    } else if (args[0] === '--bg') {
+      console.log(JSON.stringify({ cwd: process.cwd(), args }));
+    } else process.exit(2);
+  `, { mode: 0o755 });
+  const invoke = (command, owner, sessions, options = [], cwd = repo) => {
+    const result = spawnSync(process.execPath, [path.join(root, 'bin/devflow-run'), 'worktree', command, '--path', worktree, ...options], {
+      cwd, encoding: 'utf8', env: { ...process.env, PATH: tmp + path.delimiter + process.env.PATH,
+        CLAUDE_CODE_SESSION_ID: owner, DEVFLOW_TEST_SESSIONS: JSON.stringify(sessions) },
+    });
+    assert.ok(result.stdout, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const paused = { sessionId: first, cwd: path.join(worktree, 'subdir'), state: 'blocked' };
+  assert.equal(invoke('reserve', second, [paused]).reserved, false);
+  const launches = ['--branch', 'fix/21-kept', '--lane', '2', '--issues', '21,22'];
+  assert.equal(invoke('launch', second, [paused], launches).launched, false);
+  assert.equal(invoke('reserve', first, [paused]).reserved, true);
+  assert.equal(invoke('reserve', second, [{ ...paused, cwd: repo }]).reserved, false, 'reservation covers the gap before entry');
+  assert.equal(invoke('reserve', second, [{ id: first.slice(0, 8), cwd: repo, state: 'blocked' }]).reserved, false);
+  assert.equal(invoke('release', second, [paused]).released, false);
+  assert.equal(invoke('release', first, [paused], [], worktree).released, true);
+  assert.equal(invoke('reserve', first, []).reserved, true);
+  assert.equal(invoke('reserve', second, [{ ...paused, state: 'done' }]).reserved, true);
+  assert.equal(invoke('release', first, []).released, false);
+  assert.equal(invoke('release', second, []).released, true);
+  const launch = invoke('launch', second, [], launches);
+  assert.equal(launch.launched, true, launch.reason);
+  assert.deepEqual(JSON.parse(launch.output), {
+    cwd: worktree, args: ['--bg', '--name', 'devflow-lane-2', '/devflow:next-task #21 #22 --chain --isolated'],
+  });
+  assert.match(skill('dispatch'), /worktree launch[^\n]*--path[^\n]*--branch/);
+  assert.match(skill('autopilot'), /follow step 4 of[^\n]*dispatch[^\n]*worktree launch/i);
+  const setup = section(skill('next-task'), '## 2b. Isolated mode');
+  assert.ok(setup.indexOf('worktree reserve') < setup.indexOf('git worktree add'));
+  assert.ok(setup.indexOf('worktree reserve') < setup.indexOf('park --issue'));
+});
+
+test('SA4 and SA8 setup verify repository issue history instead of relying on MCP authentication', () => {
+  for (const name of ['init', 'doctor']) {
+    const body = skill(name);
+    assert.match(body, /issue.event[^\n]*all pages[^\n]*devflow-gh[^\n]*issue-events/i);
+    assert.match(body, /issue.event history (?:access )?unavailable[^\n]*conflict[^\n]*reopen/i);
+    assert.match(body, /authenticated `gh`[^\n]*repository/i);
+  }
+});
+
+test('SA6 orphan checks and dispatch keep a paused session as a live owner', () => {
+  const autopilot = skill('autopilot');
+  assert.match(autopilot, /activeIssues[^\n]*state: working[^\n]*state: blocked/i);
+  assert.match(autopilot, /unmatched working or blocked `devflow-lane-\*`/i);
+  assert.match(autopilot, /orphaned[^\n]*possibly related working or blocked lane/i);
+  assert.match(autopilot, /defer a lane[^\n]*working or blocked session/i);
+});
+
+test('SA6 Doctor can recover a verified idle claim while its implementing PR remains open', () => {
+  const check = skill('doctor').split('6. **Idle in-progress issues.**')[1].split('7. **')[0];
+  assert.match(check, /open devflow PR[^\n]*implements the issue/i);
+  assert.match(check, /fresh[^\n]*blocked[^\n]*session/i);
+  assert.match(check, /re-read[^\n]*same claim[^\n]*open PR/i);
+  assert.match(check, /--fix[^\n]*after a yes[^\n]*labels\.inProgress[^\n]*labels\.ready/i);
 });
