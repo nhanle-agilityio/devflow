@@ -1,20 +1,45 @@
 #!/usr/bin/env node
 'use strict';
-// devflow-gh: detect whether an executable gh is on PATH without running it.
+// devflow-gh: detect gh or read paginated issue events with a fixed GET request.
 // Usage: devflow-gh
-// Prints one JSON object with a boolean gh field and exits 0. Node, no dependencies.
+//        devflow-gh issue-events --repo <owner>/<repo> --issue <n>
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 
-const directories = process.env.PATH?.split(path.delimiter) ?? [];
-const gh = directories.some((directory) => {
-  const candidate = path.join(directory, 'gh');
-  try {
-    fs.accessSync(candidate, fs.constants.X_OK);
-    return fs.statSync(candidate).isFile();
-  } catch {
-    return false;
+function main(args) {
+  if (!args.length) {
+    const directories = process.env.PATH?.split(path.delimiter) ?? [];
+    const gh = directories.some((directory) => {
+      const candidate = path.join(directory, 'gh');
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return fs.statSync(candidate).isFile();
+      } catch {
+        return false;
+      }
+    });
+    return { gh };
   }
-});
-console.log(JSON.stringify({ gh }));
+
+  const [command, repoFlag, repo, issueFlag, issue] = args;
+  if (args.length !== 5 || command !== 'issue-events' || repoFlag !== '--repo' || issueFlag !== '--issue'
+    || !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo) || repo.endsWith('/.') || repo.endsWith('/..') || !/^[1-9]\d*$/.test(issue)) {
+    throw new Error('Usage: devflow-gh issue-events --repo <owner>/<repo> --issue <n>');
+  }
+  const pages = JSON.parse(execFileSync('gh', [
+    'api', '--method', 'GET', '--paginate', '--slurp', `repos/${repo}/issues/${issue}/events`,
+  ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000, maxBuffer: 8 * 1024 * 1024 }));
+  if (!Array.isArray(pages) || !pages.length || !pages.every(Array.isArray)) {
+    throw new Error('Expected paginated issue event arrays');
+  }
+  return pages.flat();
+}
+
+try {
+  console.log(JSON.stringify(main(process.argv.slice(2))));
+} catch (error) {
+  console.error(`devflow-gh: ${error.code ?? error.message}`);
+  process.exitCode = 1;
+}

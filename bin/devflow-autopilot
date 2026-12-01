@@ -10,10 +10,14 @@ Reads planTick input as JSON on stdin. For example:
 {"now":"2026-11-26T10:00:00Z","children":[{"number":1,"state":"open","labels":["agent:ready"],"body":"","hotspots":[],"dependsOn":[],"lastActivity":null,"pr":null}]}
 Optional settings: external, labels, autoReady, maxLanes, ignoreHotspots, stallHours,
 maxAgentCallsPerTick, agentCallsUsed, nextTaskMaxAgentCalls, activeIssues (issues a working lane holds),
-unknownLanes (default true: turns the orphan check off), orphanMinutes (default 15),
-recentFailures ([{issue, at}]), retryMinutes (default 30) and baseBranch (compared with each PR's optional base).
+unknownLanes (true when sessions cannot be read), epic and unmatchedLanes ([{issues: [{number, epic}]}]),
+orphanMinutes (default 15), recentFailures ([{issue, at}]), retryMinutes (default 30) and baseBranch.
+For each child, reopenedAt is the latest reopen timestamp (null when the full history has none).
+Supply implementing PRs in prs (or a single pr), with mergedAt from an individual read for merged PRs.
+For review children, activeClaim and explicitHold flag holds found in the issue's comments.
 Prints ready issues, running, stalled and orphaned issues, close (issues merged into baseBranch),
-dispatch lanes, stacked issues, waiting reasons, warnings, budgetLeft and done as JSON. Exits 1 on invalid input.`;
+reviewReset (issues and their closed-unmerged PRs), dispatch lanes, stacked issues, waiting reasons,
+warnings, budgetLeft and done as JSON. Exits 1 on invalid input.`;
 
 const DEFAULT_LABELS = {
   ready: 'agent:ready', inProgress: 'agent:in-progress', review: 'agent:review',
@@ -31,31 +35,77 @@ function timestamp(value, name) {
   return time;
 }
 
+function validatePR(pr, number) {
+  if (!isObject(pr) || !isPositiveInt(pr.number) || !['open', 'closed'].includes(pr.state)
+    || typeof pr.merged !== 'boolean' || (pr.base !== undefined && typeof pr.base !== 'string')
+    || (pr.state === 'open' && !isCount(pr.aheadBy)))
+    throw new Error(`#${number} has invalid PR data`);
+  if (pr.mergedAt != null) timestamp(pr.mergedAt, `PR #${pr.number} mergedAt`);
+}
+
 function validateIssue(issue, child) {
   if (!isObject(issue) || !isPositiveInt(issue.number)) throw new Error('expected a positive issue number');
-  const { number, state, pr } = issue;
+  const { number, state, pr, prs } = issue;
   if (!['open', 'closed'].includes(state) || !isStringList(issue.labels))
     throw new Error(`#${number} needs an open or closed state and a list of labels`);
-  if (pr !== null && (!isObject(pr) || !isPositiveInt(pr.number) || !['open', 'closed'].includes(pr.state)
-    || typeof pr.merged !== 'boolean' || (pr.base !== undefined && typeof pr.base !== 'string')
-    || (pr.state === 'open' && !isCount(pr.aheadBy))))
-    throw new Error(`#${number} has invalid PR data`);
+  if (pr != null) validatePR(pr, number);
+  if (prs !== undefined) {
+    if (!Array.isArray(prs)) throw new Error(`#${number} needs a list of PRs`);
+    prs.forEach((candidate) => validatePR(candidate, number));
+  }
+  if (issue.reopenedAt != null) timestamp(issue.reopenedAt, `#${number} reopenedAt`);
   if (!child) return;
   if (typeof issue.body !== 'string' || !isStringList(issue.hotspots)
     || !Array.isArray(issue.dependsOn) || !issue.dependsOn.every(isPositiveInt))
     throw new Error(`#${number} needs a body, hotspot paths and dependency numbers`);
   if (issue.lastActivity != null) timestamp(issue.lastActivity, `#${number} lastActivity`);
+  for (const key of ['activeClaim', 'explicitHold']) {
+    if (issue[key] !== undefined && typeof issue[key] !== 'boolean')
+      throw new Error(`#${number} ${key} must be a boolean`);
+  }
+}
+
+function qualifiesForClose(pr, reopenedAt, baseBranch) {
+  return pr.state === 'closed' && pr.merged && !!baseBranch && pr.base === baseBranch
+    && !!pr.mergedAt && (reopenedAt === null || Date.parse(pr.mergedAt) > Date.parse(reopenedAt));
+}
+
+function selectPR(issue, baseBranch) {
+  const prs = issue.prs ?? (issue.pr ? [issue.pr] : []);
+  const qualifyingMerge = prs.find((pr) => qualifiesForClose(pr, issue.reopenedAt, baseBranch));
+  const incompleteMerge = prs.find((pr) => pr.merged && pr.base === baseBranch
+    && (issue.reopenedAt === undefined || !pr.mergedAt));
+  const openPR = prs.find((pr) => pr.state === 'open');
+  return qualifyingMerge ?? incompleteMerge ?? openPR ?? prs.find((pr) => !pr.merged) ?? null;
+}
+
+function hasUnknownLanes(unmatchedLanes, epic, children) {
+  if (!Array.isArray(unmatchedLanes) || !isPositiveInt(epic))
+    throw new Error('unmatchedLanes needs an array of lanes and a positive epic number');
+  const numbers = new Set(children.map((issue) => issue.number));
+  let unknown = false;
+  for (const lane of unmatchedLanes) {
+    if (!Array.isArray(lane?.issues)) throw new Error('unmatchedLanes needs issue lists');
+    if (!lane.issues.length) unknown = true;
+    for (const issue of lane.issues) {
+      if (!isPositiveInt(issue?.number) || (issue.epic != null && !isPositiveInt(issue.epic)))
+        throw new Error('unmatchedLanes needs issue numbers and their epic numbers or null');
+      if (numbers.has(issue.number) || issue.epic == null || issue.epic === epic) unknown = true;
+    }
+  }
+  return unknown;
 }
 
 function readState(input) {
   if (!isObject(input)) throw new Error('input must be a JSON object');
   const {
-    children, external = [], labels = {}, autoReady = 'off', maxLanes = 3, stallHours = 12,
+    children: rawChildren, external: rawExternal = [], labels = {}, autoReady = 'off', maxLanes = 3, stallHours = 12,
     maxAgentCallsPerTick = 20, agentCallsUsed = 0, nextTaskMaxAgentCalls = 0, ignoreHotspots,
-    activeIssues = [], unknownLanes = true, orphanMinutes = 15, recentFailures = [], retryMinutes = 30, baseBranch,
+    activeIssues = [], epic, unmatchedLanes, unknownLanes = unmatchedLanes === undefined,
+    orphanMinutes = 15, recentFailures = [], retryMinutes = 30, baseBranch,
   } = input;
   const now = timestamp(input.now, 'now');
-  if (!Array.isArray(children) || !Array.isArray(external)) throw new Error('children and external must be arrays');
+  if (!Array.isArray(rawChildren) || !Array.isArray(rawExternal)) throw new Error('children and external must be arrays');
   if (!isObject(labels) || Object.keys(DEFAULT_LABELS).some((key) => key in labels && typeof labels[key] !== 'string'))
     throw new Error('labels must map label keys to names');
   if (!['off', 'low', 'all'].includes(autoReady)) throw new Error('autoReady must be off, low or all');
@@ -80,14 +130,19 @@ function readState(input) {
   }
   if (ignoreHotspots !== undefined && !isStringList(ignoreHotspots)) throw new Error('ignoreHotspots must be a list of paths');
 
-  children.forEach((issue) => validateIssue(issue, true));
-  external.forEach((issue) => validateIssue(issue, false));
+  rawChildren.forEach((issue) => validateIssue(issue, true));
+  rawExternal.forEach((issue) => validateIssue(issue, false));
+  const prepare = (issue) => ({ ...issue, pr: selectPR(issue, baseBranch) });
+  const children = rawChildren.map(prepare);
+  const external = rawExternal.map(prepare);
+  const uncertainLanes = unmatchedLanes === undefined ? false : hasUnknownLanes(unmatchedLanes, epic, children);
   const byNumber = new Map([...children, ...external].map((issue) => [issue.number, issue]));
   if (byNumber.size !== children.length + external.length) throw new Error('duplicate issue number');
   return {
     children, byNumber, labels: { ...DEFAULT_LABELS, ...labels }, autoReady, maxLanes, ignoreHotspots,
     stallBefore: now - stallHours * 3600000, nextTaskMaxAgentCalls,
-    activeIssues, unknownLanes, orphanBefore: now - orphanMinutes * 60000, failures, retryMinutes, now, baseBranch,
+    activeIssues, unknownLanes: unknownLanes || uncertainLanes,
+    orphanBefore: now - orphanMinutes * 60000, failures, retryMinutes, now, baseBranch,
     budget: Math.max(0, maxAgentCallsPerTick - agentCallsUsed),
   };
 }
@@ -109,8 +164,7 @@ function firstDependencyHold(issue, { byNumber, labels }) {
   return null;
 }
 
-function readinessHold(issue, { autoReady, labels }) {
-  if (autoReady === 'off') return 'spec.autoReady is off';
+function manualHold(issue) {
   const body = issue.body.replace(/<!--[\s\S]*?-->/g, '');
   if (/^[ \t]*Ready:[ \t]*manual[ \t]*\r?$/im.test(body)) return 'Ready: manual';
   const sections = body.split(/^(?=#{1,2}[ \t]+)/m);
@@ -118,6 +172,13 @@ function readinessHold(issue, { autoReady, labels }) {
     const match = /^##[ \t]+Open questions[ \t]*#*[ \t]*\r?\n([\s\S]*)$/i.exec(section);
     if (match && match[1].trim() && !/^none$/i.test(match[1].trim())) return 'open questions';
   }
+  return null;
+}
+
+function readinessHold(issue, { autoReady, labels }) {
+  if (autoReady === 'off') return 'spec.autoReady is off';
+  const hold = manualHold(issue);
+  if (hold) return hold;
   if (autoReady === 'low' && !issue.labels.includes(labels.riskLow)) return 'high risk (spec.autoReady: low)';
   return null;
 }
@@ -125,9 +186,10 @@ function readinessHold(issue, { autoReady, labels }) {
 function classifyChildren(state) {
   const { labels } = state;
   const open = state.children.filter((issue) => issue.state === 'open').sort((a, b) => a.number - b.number);
-  const ready = [], running = [], stalled = [], orphaned = [], close = [], waiting = [], runnable = [], warnings = [];
+  const ready = [], running = [], stalled = [], orphaned = [], close = [], reviewReset = [];
+  const waiting = [], runnable = [], warnings = [];
   for (const issue of open) {
-    if (issue.pr?.merged && state.baseBranch && issue.pr.base === state.baseBranch) {
+    if (issue.pr && qualifiesForClose(issue.pr, issue.reopenedAt, state.baseBranch)) {
       close.push(issue.number);
       continue;
     }
@@ -148,14 +210,24 @@ function classifyChildren(state) {
       if (Date.parse(issue.lastActivity) < state.stallBefore) stalled.push(issue.number);
       continue;
     }
-    // A PR in review waits for its merge: reported every tick so a human merge is never waited on silently.
+    if (issue.pr?.merged) {
+      waiting.push({ issue: issue.number, reason: `PR #${issue.pr.number}: retry merge and reopen history reads` });
+      continue;
+    }
+    const held = [labels.blocked, labels.triage].find((label) => issue.labels.includes(label));
     if (issue.labels.includes(labels.review)) {
+      if (issue.pr?.state === 'closed') {
+        const hold = held || manualHold(issue) || (issue.explicitHold && 'explicit hold')
+          || (issue.activeClaim && 'active claim') || (state.unknownLanes && 'lane ownership uncertain');
+        if (hold) waiting.push({ issue: issue.number, reason: `PR #${issue.pr.number} closed without merge: ${hold}` });
+        else reviewReset.push({ issue: issue.number, pr: issue.pr.number });
+        continue;
+      }
       const pr = issue.pr && issue.pr.state === 'open' ? `PR #${issue.pr.number} in review` : 'in review';
       waiting.push({ issue: issue.number, reason: `${pr}: waits for its merge (a human merges risk:high and decisions:review PRs; the gate merges risk:low)` });
       continue;
     }
     // Blocked and untriaged children are reported, never silently skipped.
-    const held = [labels.blocked, labels.triage].find((label) => issue.labels.includes(label));
     if (held) {
       waiting.push({ issue: issue.number, reason: held });
       continue;
@@ -170,7 +242,7 @@ function classifyChildren(state) {
     if (!alreadyReady) ready.push(issue.number);
     if (!backingOff) runnable.push(issue);
   }
-  return { ready, running, stalled, orphaned, close, waiting, runnable, warnings, done: open.length === 0 };
+  return { ready, running, stalled, orphaned, close, reviewReset, waiting, runnable, warnings, done: open.length === 0 };
 }
 
 function planTick(input) {

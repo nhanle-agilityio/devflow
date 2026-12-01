@@ -53,7 +53,7 @@ Eligible `risk:low` issues take a short path with a failing test first, then che
 
 With `/devflow:dispatch`, linear dependency links share a lane. Hub children (several children of one parent) and multi-parent children wait in `stacked` and start in parallel once their parents have open PRs with commits ahead of their base. Their work stacks on the parent branch, or on an integration commit when several parent PRs are open. Shared hotspots keep work in the same lane. For readiness, a `Depends on #n` dependency is satisfied when #n is closed, or is open, not `agent:blocked`, and has an open PR whose head is ahead of its base. This is separate from the merge gate's rule below.
 
-After approval, run `/devflow:autopilot #<epic>` to sync PRs, apply collaborator answers and start eligible lanes. The epic's plan comment shows waiting reasons, stalled work and the remaining agent budget. Run the command again after an interruption to resume from that comment.
+After approval, run `/devflow:autopilot #<epic>` to sync PRs, apply collaborator answers and start eligible lanes. The epic's plan comment shows waiting reasons, stalled work and the remaining agent budget. Run the command again after an interruption to resume from that comment. Init and Doctor check issue event access for Sync conflict holds and Autopilot reopen history. If the selected GitHub MCP server lacks an event tool, authenticate `gh` for the project repository. Dispatch and Autopilot resume an idle lane in its existing worktree. A paused lane keeps its worktree.
 
 ## Install
 
@@ -67,10 +67,10 @@ After approval, run `/devflow:autopilot #<epic>` to sync PRs, apply collaborator
 
 ## Set up a project
 
-1. Run `/devflow:init` to create `.claude/devflow.json` and choose the optional review, merge gate, and mention workflows.
+1. Run `/devflow:init` to prepare the config and choose the optional review, merge gate, and mention workflows. If the project base differs from the repository default, land the config and schema PR on the base first, then the workflow and bootstrap PR on the default branch.
 2. Put project conventions in `CLAUDE.md`. Init probes GitHub MCP and generates an allow list using the responding server's prefix. Background sessions need permissions in advance.
 3. Run `/devflow:doctor` and check **Waiting on you** for the next action. Doctor also reports the **Automatically delete head branches** setting.
-4. After a plugin update, run `/devflow:init --upgrade` to review template and config changes.
+4. After a plugin update, run `/devflow:init --upgrade` to review template and config changes. Restart active Autopilot loops to load the updated skill.
 
 For GitHub review and mentions, install the Claude GitHub App on the target repository and add the `CLAUDE_CODE_OAUTH_TOKEN` repository secret. With GitHub review enabled, `/devflow:doctor` looks for a completed App-backed verdict in that repository. If there is no evidence yet, open a sample PR and let the review finish. [Claude Code Action setup guide](https://github.com/anthropics/claude-code-action/blob/main/docs/setup.md#manual-setup-direct-api)
 
@@ -107,7 +107,7 @@ With the default question policy, `decide` takes the recommended option and reco
 ## Merge gate
 
 - This optional GitHub Action merges at most one eligible `risk:low` PR per run. Start with `mergeGate.enabled` and `mergeGate.dryRun` both true, then review the summary before turning dry run off.
-- Install the workflow on the default branch, add `DEVFLOW_GATE_TOKEN` (Contents, Pull requests and Issues read/write; checks are read with the workflow token), enable merge commits, and match workflow triggers to the required checks. [Gate details](DESIGN.md#risk-and-the-merge-gate)
+- Install the workflow on the default branch, enable merge commits, and match workflow triggers to the required checks. The repository-scoped fine-grained PAT `DEVFLOW_GATE_TOKEN` requires Contents read/write, Pull requests read/write, and Issues read/write, even with `spec.autoReady` off. Actions write stays disabled. The workflow's `GITHUB_TOKEN` reads check runs and commit statuses. Review and mention workflows use `CLAUDE_CODE_OAUTH_TOKEN`. [Gate details](DESIGN.md#risk-and-the-merge-gate)
 - CI and status events wake the gate, and a scheduled pass checks the full queue every 15 minutes. Run `/devflow:init --upgrade` to install the schedule and update the reusable pin or copied gate.
 - The gate requires a mergeable PR on the configured base, green required checks on the current head, and clear review threads. Linked issues must be free of active claims and their dependencies must be closed. Every integrated parent must have merged into the configured base. A required `devflow/review` pass must match the PR number, head commit and current target base. An empty effective check list stops merges.
 - Behind PRs queue for an update (`deferred: waits for its turn`). A retargeted child with a merged parent refreshes its diff before the gate judges its risk. Open conflicts get a temporary PR hold and a `/devflow:sync` note. The gate can release its hold once GitHub reports the PR is mergeable. The gate holds `decisions:review` for a human unless `nextTask.trustDecisions` is true.

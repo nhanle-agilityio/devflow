@@ -64,13 +64,15 @@ With `--plan`, stop here: start no session, post nothing and change nothing. Oth
 
 ## 4. Start one background session per lane
 
-A child whose open parents all have qualifying open PRs gets its own lane unless hotspots or another linear link group it with other work. Start sessions only for entries in `lanes`. For lane `n` (1-based) with issues `#a #b ...`, run via Bash:
+A child whose open parents all have qualifying open PRs gets its own lane unless hotspots or another linear link group it with other work. Start sessions only for entries in `lanes`. For each lane, use step 2b.1 of `${CLAUDE_PLUGIN_ROOT}/skills/next-task/SKILL.md` to locate the resume branches before launch. When the selected Git branch is held by a linked worktree, use `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" worktree launch --path <verified holder path> --branch <selected branch> --lane <n> --issues <a,b,...>` (also pass `--plugin-dir <dispatch.pluginDir>` when set). The helper checks the holder again and launches Claude with that directory as its cwd, including when `worktree.dir` is outside `.claude/worktrees/`. If the holder is busy or unverified, defer the affected issues. When a chain needs different worktrees, start only the prefix that can run in the same worktree and defer the rest. The new session rechecks the selection and reserves its worktree before any setup write.
+
+For a lane with no linked holder, run via Bash from the repository checkout:
 
 ```bash
 claude --bg --name devflow-lane-<n> "/devflow:next-task #a #b --chain --isolated"
 ```
 
-Add `--plugin-dir <dispatch.pluginDir>` right after `--bg` when that config key is set. Capture the short session id the command prints. Keep `--chain --isolated` even for a single-issue lane.
+Add `--plugin-dir <dispatch.pluginDir>` right after `--bg` when that config key is set. Capture the short session id from the command output (the `output` field for `worktree launch`). Keep `--chain --isolated` even for a single-issue lane.
 
 If `claude --bg` fails (not available, "Workspace not trusted", or any other error), stop starting further lanes. For the failed lane and every lane not yet started, print the exact command the user can run in a separate terminal instead:
 

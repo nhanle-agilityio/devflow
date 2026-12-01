@@ -3,6 +3,9 @@
 // devflow-run: deterministic steps for the next-task engine. Node, no dependencies.
 // Usage: devflow-run check [--config .claude/devflow.json] [--only <position,...>]
 //        devflow-run branch --issue <n> --name <branch> --from <ref> [--parents <ref,...>] [--remote origin]
+//        devflow-run branch --locate --issue <n> --name <branch> --from <ref> [--prefix <prefix>]
+//        devflow-run worktree reserve|release --path <absolute path>
+//        devflow-run worktree launch --path <path> --branch <branch> --lane <n> --issues <n,...> [--plugin-dir <dir>]
 //        devflow-run restore --to <branch>
 //        devflow-run commit < payload.json   (paths may be absolute under the repository root; optional testLock
 //                                             names a lock held during the red check)
@@ -14,7 +17,8 @@
 // check: a check with "lock": "<name>" holds that lock while it runs.
 // Prints one JSON object. Exit 1 means the operation could not run.
 
-const { spawn, spawnSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -171,8 +175,88 @@ function commitFor(ref) {
   return result.status === 0 ? result.stdout.trim() : null;
 }
 
+function locateBranchWorktree(ref) {
+  const entries = git('worktree', 'list', '--porcelain', '-z').split('\0\0');
+  const holders = entries.map((entry) => entry.split('\0')).filter((fields) => fields.includes(`branch ${ref}`));
+  if (!holders.length) return null;
+  const [holder] = holders;
+  const directory = holder[0].slice('worktree '.length);
+  if (holders.length !== 1 || !holder[0].startsWith('worktree ') || holder.some((field) => /^prunable\b/.test(field))) {
+    throw new Error(`Cannot verify the worktree holding ${ref}`);
+  }
+  const current = gitResult('-C', directory, 'symbolic-ref', 'HEAD');
+  if (current.status !== 0 || current.stdout.trimEnd() !== ref) {
+    throw new Error(`Cannot verify the worktree holding ${ref} at ${directory}`);
+  }
+  return directory;
+}
+
+function canonicalPath(directory) {
+  directory = path.resolve(directory);
+  try {
+    return fs.realpathSync(directory);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return path.join(canonicalPath(path.dirname(directory)), path.basename(directory));
+  }
+}
+
+function runWorktree([action, ...args]) {
+  if (!['reserve', 'release', 'launch'].includes(action)) throw new Error('Expected worktree reserve, release or launch');
+  const options = optionsFor(args, action === 'launch' ? ['path', 'branch', 'lane', 'issues', 'plugin-dir'] : ['path']);
+  if (!path.isAbsolute(options.path ?? '')) throw new Error('Expected an absolute worktree path');
+  const directory = canonicalPath(options.path);
+  const key = createHash('sha256').update(directory).digest('hex');
+  const ref = `refs/devflow/worktrees/${key}`;
+  const current = gitResult('rev-parse', '--verify', '--quiet', ref);
+  const previous = current.status === 0 ? current.stdout.trim() : '';
+  const holder = previous ? git('cat-file', 'blob', previous).trim() : '';
+  const session = process.env.CLAUDE_CODE_SESSION_ID;
+  if (!session) throw new Error('Cannot verify the current Claude session ID');
+  if (action === 'release') {
+    const released = holder === session && gitResult('update-ref', '-d', ref, previous).status === 0;
+    return { ok: true, released };
+  }
+
+  const primary = git('worktree', 'list', '--porcelain', '-z').split('\0', 1)[0].slice('worktree '.length);
+  if (directory === canonicalPath(primary)) throw new Error('Refusing to reserve or launch in the primary checkout');
+  const listing = JSON.parse(execFileSync('claude', ['agents', '--json'], { encoding: 'utf8', timeout: 15000 }));
+  if (!Array.isArray(listing) || listing.some((entry) => !path.isAbsolute(entry?.cwd ?? '') ||
+      ![entry.sessionId, entry.id].some((id) => typeof id === 'string' && id.length))) {
+    throw new Error('Cannot verify worktree ownership from Claude sessions');
+  }
+  const busy = listing.some((entry) => {
+    if ((action === 'reserve' && entry.sessionId === session) || ['done', 'failed', 'stopped'].includes(entry.state)) return false;
+    const cwd = canonicalPath(entry.cwd);
+    const ownsReservation = entry.sessionId ? entry.sessionId === holder : holder.startsWith(entry.id);
+    return ownsReservation || cwd === directory || cwd.startsWith(directory + path.sep);
+  });
+  const reason = `Worktree is held by another Claude session: ${directory}`;
+  if (action === 'reserve') {
+    if (busy) return { ok: true, reserved: false, reason };
+    if (holder === session) return { ok: true, reserved: true, path: directory };
+    const sha = execFileSync('git', ['hash-object', '-w', '--stdin'], { input: session, encoding: 'utf8' }).trim();
+    // Compare-and-swap prevents two sessions that saw the same idle path from both reserving it.
+    const written = gitResult('update-ref', ref, sha, previous || '0'.repeat(sha.length));
+    return written.status === 0 ? { ok: true, reserved: true, path: directory } : { ok: true, reserved: false, reason };
+  }
+
+  const branch = checkRefName(options.branch);
+  const checkedOut = locateBranchWorktree(`refs/heads/${branch}`);
+  if (!checkedOut || canonicalPath(checkedOut) !== directory) throw new Error(`Cannot verify ${branch} at ${directory}`);
+  if (busy) return { ok: true, launched: false, reason };
+  if (!/^[1-9]\d*$/.test(options.lane ?? '') || !/^[1-9]\d*(?:,[1-9]\d*)*$/.test(options.issues ?? '')) {
+    throw new Error('Expected a positive lane number and a comma-separated list of issue numbers');
+  }
+  const issues = options.issues.split(',').map((number) => `#${number}`).join(' ');
+  const plugin = options['plugin-dir'] ? ['--plugin-dir', path.resolve(options['plugin-dir'])] : [];
+  const output = execFileSync('claude', ['--bg', ...plugin, '--name', `devflow-lane-${options.lane}`,
+    `/devflow:next-task ${issues} --chain --isolated`], { cwd: directory, encoding: 'utf8', timeout: 30000 }).trim();
+  return { ok: true, launched: true, output };
+}
+
 function runBranch(args) {
-  const options = optionsFor(args, ['issue', 'name', 'from', 'parents', 'remote', 'prefix'], ['require-existing']);
+  const options = optionsFor(args, ['issue', 'name', 'from', 'parents', 'remote', 'prefix'], ['require-existing', 'locate']);
   const protectedName = protectedMatcher(readConfig(CONFIG_PATH));
   const issue = options.issue;
   if (!/^[1-9]\d*$/.test(issue ?? '')) throw new Error('Expected a positive issue number');
@@ -188,7 +272,7 @@ function runBranch(args) {
   const parents = options.parents === undefined ? [] : options.parents.split(',').map((parent) => checkRefName(parent));
   const prefix = options.prefix ?? (/^[^/]+\//.test(branch) ? `${branch.split('/')[0]}/${issue}-` : '');
   if (prefix) checkRefName(`${prefix}probe`);
-  if (dirtyFiles().length) throw new Error('The working tree has uncommitted changes');
+  if (!options.locate && dirtyFiles().length) throw new Error('The working tree has uncommitted changes');
 
   // Use an explicit fetch destination so a custom fetch refspec cannot write a local branch.
   git('remote', 'get-url', remote);
@@ -229,6 +313,8 @@ function runBranch(args) {
       tracking = commitFor(remoteRef(branch));
     }
   }
+
+  if (options.locate) return { ok: true, branch, exists: !!(local || tracking), worktree: locateBranchWorktree(localRef(branch)) };
 
   const action = local || tracking ? 'resumed' : 'created';
   let remoteAhead = false;
@@ -529,6 +615,7 @@ async function main([subcommand, ...options]) {
   if (subcommand === 'commit' && !options.length) return runCommit();
   if (subcommand === 'lock') return runLock(options);
   if (subcommand === 'branch') return runBranch(options);
+  if (subcommand === 'worktree') return runWorktree(options);
   if (subcommand === 'restore') return runRestore(options);
   if (subcommand === 'push') return runPush(options);
   if (subcommand === 'pr-body') return runPrBody(options);
