@@ -444,6 +444,10 @@ The workflow sets `devflow/review` pending on the event head SHA before review. 
 
 Carry-over is limited to a `synchronize` event. The workflow fetches the exact event head SHA and checks that it has two parents: the pre-push head and the event's base tip, in that order. It recomputes the clean merge tree, checks for review workflow file changes, and requires the first parent's latest trusted verdict to be a current-base pass. A failed lookup or validation starts a fresh review.
 
+The gate re-reads the latest trusted review status after checking threads and before its final PR read. If the required pass has been superseded, the gate skips the merge. GitHub's merge endpoint guards the head SHA. The target base is observed in the gate's final PR read.
+
+Copy and reusable installs deploy the same review workflow on both the default branch and the configured base. Doctor reports explicit App workflow validation failures and checks the two files when it finds one. Upgrade includes the generated review helper permission for background Sync. Sync uses authenticated `gh` to read the exact head's paginated status history and checks the open PR and its latest trusted status again after preparing the empty commit. The guarded push pins the retry commit and requires its parent to still be the remote branch tip.
+
 ## Run helpers
 
 `bin/devflow-gh` checks PATH for an executable `gh` file and returns a JSON boolean field named `gh`. Next-task preflight uses it to set `ghCli`.

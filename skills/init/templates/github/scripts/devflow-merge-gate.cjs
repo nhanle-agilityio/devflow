@@ -183,30 +183,38 @@ function linkedIssues(body) {
   return [...nums];
 }
 
+function reviewState(statuses, pr) {
+  // Statuses are newest first. The same SHA can appear on multiple PRs or on both sides of a retarget.
+  const latest = statuses.find((status) => {
+    if (status.context !== REVIEW_CONTEXT || status.creator?.login !== REVIEW_BOT) return false;
+    const bound = reviewBinding(status.description);
+    return !bound || bound[1] === String(pr.number);
+  });
+  const baseKey = createHash('sha256').update(pr.base.ref).digest('hex');
+  return latest && (reviewBinding(latest.description)?.[2] === baseKey ? latest.state : 'needs fresh review');
+}
+
+function readStatuses({ github, reader, context }, sha) {
+  const client = reader || github;
+  return client.paginate(client.rest.repos.listCommitStatusesForRef, {
+    ...context.repo, ref: sha, per_page: 100,
+  });
+}
+
 // Review requires a bound status. Other checks can use a successful check run or status.
-// Read with `reader` (the workflow's GITHUB_TOKEN, granted checks: read and statuses: read): a fine-grained
-// PAT cannot always be given Checks access. Falls back to `github` for callers that pass no reader.
-async function checksGreen({ github, reader, context }, pr, names) {
-  const { owner, repo } = context.repo;
+// Read with the workflow's GITHUB_TOKEN when available, since the PAT may lack Checks access.
+async function checksGreen(ctx, pr, names) {
+  const { github, reader, context } = ctx;
   const client = reader || github;
   const sha = pr.head.sha;
-  const runs = await client.paginate(client.rest.checks.listForRef, { owner, repo, ref: sha, per_page: 100 });
-  const statuses = await client.paginate(client.rest.repos.listCommitStatusesForRef, {
-    owner, repo, ref: sha, per_page: 100,
-  });
+  const runs = await client.paginate(client.rest.checks.listForRef, { ...context.repo, ref: sha, per_page: 100 });
+  const statuses = await readStatuses(ctx, sha);
   let reason = null;
   let running = false;
   let failed = false;
   for (const name of names) {
     if (name === REVIEW_CONTEXT) {
-      // Statuses are newest first. The same SHA can appear on multiple PRs or on both sides of a retarget.
-      const latest = statuses.find((status) => {
-        if (status.context !== REVIEW_CONTEXT || status.creator?.login !== REVIEW_BOT) return false;
-        const bound = reviewBinding(status.description);
-        return !bound || bound[1] === String(pr.number);
-      });
-      const baseKey = createHash('sha256').update(pr.base.ref).digest('hex');
-      const state = latest && (reviewBinding(latest.description)?.[2] === baseKey ? latest.state : 'needs fresh review');
+      const state = reviewState(statuses, pr);
       if (state === 'success') continue;
       if (state === 'pending') running = true;
       if (state === 'failure' || state === 'error') failed = true;
@@ -999,6 +1007,10 @@ async function evaluate(ctx, config, listed, state) {
   const open = await unresolvedThreads(ctx, pr);
   if (open > 0) return { action: 'skipped', reason: `${open} unanswered review threads` };
 
+  if (!dryRun && required.includes(REVIEW_CONTEXT)) {
+    const review = reviewState(await readStatuses(ctx, pr.head.sha), pr);
+    if (review !== 'success') return { action: 'skipped', reason: `waiting for ${REVIEW_CONTEXT}: ${review || 'missing'}` };
+  }
   const final = await recheckCandidate(ctx, config, pr, dependencies);
   if (final.reason) return final;
   if (final.pr.mergeable_state === 'behind') {

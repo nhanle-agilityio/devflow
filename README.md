@@ -74,7 +74,7 @@ After approval, run `/devflow:autopilot #<epic>` to sync PRs, apply collaborator
 
 For GitHub review and mentions, install the Claude GitHub App on the target repository and add the `CLAUDE_CODE_OAUTH_TOKEN` repository secret. With GitHub review enabled, `/devflow:doctor` looks for a completed App-backed verdict in that repository. If there is no evidence yet, open a sample PR and let the review finish. [Claude Code Action setup guide](https://github.com/anthropics/claude-code-action/blob/main/docs/setup.md#manual-setup-direct-api)
 
-For 3.6.0, run `/devflow:init --upgrade`. Reusable installs pin callers to `v3.6.0` once the tag exists. Copy installs refresh the review workflow and merge gate script. After the upgrade is deployed, close and reopen each open PR with a legacy `devflow/review` status, or push a new commit to its branch, to get a verdict for its current target base.
+For 3.6.0, run `/devflow:init --upgrade`. Reusable installs pin callers to `v3.6.0` once the tag exists. Copy installs refresh the review workflow and merge gate script. With a separate project base, deploy the same review workflow to the default branch first and then to `baseBranch`. Include the generated review retry permission in `.claude/settings.json` for unattended Sync. Review retries use authenticated `gh` to read commit status history. After the upgrade is deployed, close and reopen each open PR with a legacy `devflow/review` status, or push a new commit to its branch, to get a verdict for its current target base.
 
 ## How a run stays unblocked
 
