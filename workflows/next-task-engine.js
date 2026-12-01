@@ -13,13 +13,11 @@ export const meta = {
   ],
 }
 
-// ---------------------------------------------------------------------------------------------
 // Config. Everything stack-specific comes from args.config; nothing is hardcoded here.
-// ---------------------------------------------------------------------------------------------
 
 // Test hook: the pure helpers below are function declarations (hoisted), so tests get them without a run.
 // They take every input as a parameter and never touch the run state.
-if (args && args.exports === true) return { normalizeOutput, branchNameFor, parseDiff, outside, overlap, scanWeakenedChecks, checkConfigGlobs, globToRegExp, priorityRank, orderIssues, isFixIssue, pathFor, hasHttpOrE2eRow, epicFor, classifyQuestion, questionsSchema, decisionLine, addDecisions, questionLine, warningQuestion, pickClaimWinner, nextStep }
+if (args && args.exports === true) return { normalizeOutput, branchNameFor, outside, overlap, globToRegExp, priorityRank, orderIssues, isFixIssue, pathFor, hasHttpOrE2eRow, epicFor, classifyQuestion, questionsSchema, decisionLine, addDecisions, questionLine, warningQuestion, pickClaimWinner, nextStep }
 
 // Run through /devflow:next-task only: it does the preflight and builds args. Calling this workflow
 // directly (e.g. /devflow:next-task-engine) arrives without args, so stop with a clear message.
@@ -98,9 +96,7 @@ const MCP_NOTE =
       MCP_DOWN +
       '".')
 
-// ---------------------------------------------------------------------------------------------
 // Schemas
-// ---------------------------------------------------------------------------------------------
 
 const SELECT_SCHEMA = {
   type: 'object',
@@ -551,9 +547,7 @@ const RESTORE_SCHEMA = {
   required: ['ok'],
 }
 
-// ---------------------------------------------------------------------------------------------
 // Prompt builders. One small function per stage.
-// ---------------------------------------------------------------------------------------------
 
 // Set once when the configured reviewer agent type cannot be started; later reviews use the default agent.
 let reviewerMissing = ''
@@ -567,8 +561,6 @@ function parentsOf(issue) {
   return Array.isArray(issue.parents) ? issue.parents : []
 }
 
-// Where the issue's own changes start: the base branch; the parent PR's branch when stacked on exactly one;
-// the integration commit (all parents merged) when stacked on several. Before Integrate ran, a multi-stack starts at the base.
 function parentRefFor(issue) {
   const parents = parentsOf(issue)
   if (parents.length === 1) return `${remote}/${parents[0].branch}`
@@ -576,7 +568,6 @@ function parentRefFor(issue) {
   return baseRef
 }
 
-// A single parent: the PR targets that branch. Several parents (merged into the branch): the PR targets the base branch.
 function prBaseFor(issue) {
   const parents = parentsOf(issue)
   return parents.length === 1 ? parents[0].branch : base
@@ -667,23 +658,18 @@ function readReturn(src) {
   return 'specRead ("none")'
 }
 
-// How tests point at their Test cases row. The issue's own pattern wins over the default.
 const TEST_NAMING =
   'If the issue, the spec or the plan states a naming pattern for these tests (for example test_t1_<n>_<description>), name every test exactly by that pattern: no extra prefix, suffix or feature word. Otherwise name it test_t<task>_<n>_<description> (row T1.2 -> test_t1_2_...) or, where names cannot carry the id, add a short comment such as "# T1.2".'
 
-// Test cases rows no test can cover (a manual or review checklist) are still checked, by hand, and reported row by row.
 const MANUAL_RULE =
   'For every "Test cases" row that cannot be an automated test (a manual or review checklist, for example a Makefile target or a README line), check it by hand now (in a scratch directory when it writes files, removed afterwards) and report it in manualChecks: rowId, result pass|fail|not-run, and the evidence (command and the relevant output). A "must" row may be not-run only when it truly cannot run here; say why in evidence.'
 
-// Answers from /devflow:answer live in the issue's "## Decisions" section and win over the spec.
 const DECISIONS_NOTE =
   'If the issue body has a "## Decisions" section, those decisions were made by a human after the spec was written: where they differ from the spec, the decisions win.'
 
-// A question about how commits are split, ordered or worded is never asked: it is a suggestion (rule from #93).
 const COMMIT_STRUCTURE_NOTE =
   'Commit structure: never ask a commit-structure question (how to split, order or word commits); decide it from CLAUDE.md and the plan, and mention it as a suggestion in your result instead.'
 
-// Every prompt of an agent that can return questions carries this: the object shape and the definition of changesCriterion.
 const QUESTION_NOTE =
   'Questions: return every open question as an object in "questions" with text, tag (BA, QA or Dev), recommended (the option you recommend, never empty), reason (why, never empty) and the booleans productDecision, reversible (the recommended option can be undone by a normal commit), changesCriterion, dropsMustRow, changesContract, changesStoredFormat, lowersRisk, skipsCheck, needsDestructiveGit and outsideRepo; set every boolean explicitly, true or false, and when unsure set it true (reversible: false). ' +
   'changesCriterion means "the recommended option alters what an acceptance criterion requires"; a question that only mentions a criterion, with an option that satisfies every criterion as written, sets it false (merely mentioning a criterion leaves it false). ' +
@@ -743,9 +729,7 @@ function hasHttpOrE2eRow(body) {
     )
 }
 
-// ---------------------------------------------------------------------------------------------
 // Questions: every agent that can ask returns objects; the run classifies each question.
-// ---------------------------------------------------------------------------------------------
 
 // Function declarations only: the test hook returns before any const of this file is initialised.
 function questionFlags() {
@@ -857,6 +841,7 @@ function warningQuestion(f, rounds) {
 }
 
 
+// Keep this matcher in sync with the scanner and merge gate.
 // Glob to anchored RegExp: ** crosses "/", * and ? do not. "**/" also matches zero directories.
 function globToRegExp(glob) {
   let re = ''
@@ -883,223 +868,8 @@ function globToRegExp(glob) {
   return new RegExp(`^${re}$`)
 }
 
-// ---------------------------------------------------------------------------------------------
-// Weakened checks (pure). A deterministic scan of the diff for changes that make checks pass by
-// weakening them instead of fixing the cause. Hits go to Review as critical findings; the ones the
-// reviewer accepts as justified stay in the PR and raise its risk to high at Ship.
-// ---------------------------------------------------------------------------------------------
-
-// Unified diff (any context size) -> [{file, deleted, added: [{line, text}], removed: [{line, text}]}].
-// "--- " / "+++ " are file headers only between "diff --git" and the file's first "@@"; inside a hunk they are
-// removed / added content (a removed SQL comment "-- x" is the line "--- x").
-function parseDiff(text) {
-  const files = []
-  let cur = null
-  let oldLine = 0
-  let newLine = 0
-  let inHeader = false
-  for (const raw of String(text || '').split('\n')) {
-    const line = raw.replace(/\r$/, '')
-    if (line.startsWith('diff --git ')) {
-      const m = / b\/(.+)$/.exec(line)
-      cur = { file: m ? m[1] : '', deleted: false, added: [], removed: [] }
-      files.push(cur)
-      inHeader = true
-      continue
-    }
-    if (!cur) continue
-    if (inHeader && line.startsWith('deleted file mode')) {
-      cur.deleted = true
-      continue
-    }
-    if (inHeader && line.startsWith('+++ ')) {
-      const m = /^\+\+\+ b\/(.+)$/.exec(line)
-      if (m) cur.file = m[1]
-      continue
-    }
-    if (inHeader && line.startsWith('--- ')) {
-      const m = /^--- a\/(.+)$/.exec(line)
-      if (m && !cur.file) cur.file = m[1]
-      continue
-    }
-    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
-    if (h) {
-      inHeader = false
-      oldLine = Number(h[1])
-      newLine = Number(h[2])
-      continue
-    }
-    if (inHeader) continue
-    if (line.startsWith('+')) cur.added.push({ line: newLine++, text: line.slice(1) })
-    else if (line.startsWith('-')) cur.removed.push({ line: oldLine++, text: line.slice(1) })
-    else if (line.startsWith(' ')) {
-      oldLine++
-      newLine++
-    }
-  }
-  return files
-}
-
-// Files that configure the project's checks: linters, type checkers, test runners, CI, devflow itself,
-// and any script path named in a check command. Globs, matched with globToRegExp.
-function checkConfigGlobs(checks) {
-  const globs = [
-    '.claude/devflow.json',
-    '**/pyproject.toml',
-    '**/setup.cfg',
-    '**/tox.ini',
-    '**/.flake8',
-    '**/ruff.toml',
-    '**/.ruff.toml',
-    '**/mypy.ini',
-    '**/.mypy.ini',
-    '**/pytest.ini',
-    '**/.coveragerc',
-    '**/.eslintrc*',
-    '**/eslint.config.*',
-    '**/.prettierrc*',
-    '**/tsconfig*.json',
-    '**/jest.config.*',
-    '**/vitest.config.*',
-    '**/playwright.config.*',
-    '**/.golangci.y*ml',
-    '.pre-commit-config.yaml',
-    '.github/workflows/*',
-    '.github/scripts/**',
-    '.github/actions/**',
-  ]
-  for (const c of Array.isArray(checks) ? checks : []) {
-    const words = String((c && c.run) || '').split(/\s+/).filter(Boolean)
-    // Simple commands of the check: split at && || ; |
-    const starts = String((c && c.run) || '')
-      .split(/&&|\|\||;|\|/)
-      .map((part) => part.trim().split(/\s+/)[0] || '')
-    if (starts.some((w) => w === 'make')) globs.push('Makefile', '**/Makefile')
-    for (const w of words) {
-      // A script path in the command (scripts/lint.sh, ./bin/check): a word with a slash and no flag or URL.
-      if (/^(\.\/)?[\w.-]+(\/[\w.-]+)+$/.test(w) && !/^(\.\/)?(\.venv|venv|node_modules)\//.test(w)) {
-        globs.push(w.replace(/^\.\//, ''))
-      }
-    }
-  }
-  return Array.from(new Set(globs))
-}
-
-// hits: [{file, line, kind, text}]. diffText is `git diff` output; configGlobs from checkConfigGlobs.
-// ignoreGlobs (optional, scan.ignore): files matching one are skipped entirely, except .claude/devflow.json.
-function scanWeakenedChecks(diffText, configGlobs, ignoreGlobs) {
-  const isTestFile = (f) =>
-    /(^|\/)(tests?|__tests__|spec|specs)\//.test(f) ||
-    /(^|\/)(test_[^/]*\.py|[^/]*_test\.(py|go|rs)|[^/]*\.(test|spec)\.[cm]?[jt]sx?|[^/]*Tests?\.(java|kt)|[^/]*_spec\.rb)$/.test(f) ||
-    /(^|\/)src\/test\//.test(f)
-  const isFixtureFile = (f) => /(^|\/)(fixtures?|__snapshots__|__fixtures__|testdata)\//.test(f) || /\.snap$/.test(f)
-  const COMMENT_ONLY = /^\s*(#|\/\/|\/\*|\*|--\s)/
-  const isProse = (f) => /\.(md|mdx|txt|rst|adoc)$/i.test(f) || /(^|\/)docs\//.test(f)
-  const stringsOrComments = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\/\*.*?(?:\*\/|$)|\/\/.*|#.*/g
-  const ADDED = [
-    { kind: 'noqa', re: /#\s*noqa\b/i },
-    { kind: 'type: ignore', re: /#\s*type:\s*ignore\b/ },
-    { kind: 'pyright/pylint disable', re: /#\s*(pyright:\s*ignore|pylint:\s*disable)\b/ },
-    { kind: 'skipped test', re: /@?pytest\.mark\.(skip|skipif|xfail)\b|@unittest\.(skip|skipIf|skipUnless|expectedFailure)\b|\bpytest\.(skip|xfail)\(/ },
-    { kind: 'skipped or focused test', re: /\b(it|test|describe|context|suite)\.(skip|only|todo)\b|\b(xit|xdescribe|xtest|fit|fdescribe)\(/ },
-    { kind: 'eslint-disable', re: /eslint-disable/ },
-    { kind: 'ts-ignore', re: /@ts-(ignore|nocheck|expect-error)\b/ },
-    { kind: 'empty except', re: /^\s*except\b[^:]*:\s*(pass|\.\.\.)\s*(#.*)?$/ },
-    { kind: 'collection ignored', re: /\bcollect_ignore(_glob)?\b|\bpytest_ignore_collect\b/ },
-    { kind: 'nolint', re: /\/\/\s*nolint\b/ },
-    { kind: 'rubocop:disable', re: /#\s*rubocop:disable\b/ },
-    { kind: 'skipped test', re: /@(Disabled|Ignore)\b|#\[ignore\b/ },
-    { kind: 'empty catch', re: /\bcatch\s*(\([^)]*\))?\s*\{\s*\}/ },
-  ]
-  const GO_SKIP = /\b\w+\.Skip(f|Now)?\(/
-  const HOLLOW = /^\s*assert\s+(True|1)\s*(,.*)?(#.*)?$|expect\(true\)\.(toBe\(true\)|toBeTruthy\(\))|\bassert(\.ok)?\(true\)/
-  const PKG_SCRIPT_KEY = /^(pre|post)?(test|lint|check|typecheck|type-check|tsc|format|build|ci|e2e|verify)([:._-][\w:.-]*)?$/
-  const PKG_DEP_VALUE = /^([\^~<>=v]*\d|\*$|latest$|next$|workspace:|npm:|file:|link:|git[+:]|git$|github:|gitlab:|bitbucket:|https?:)/
-  const PKG_TOOL_OPEN = /^\s*"(jest|eslintConfig|prettier|mocha|vitest|ava|nyc|c8|lint-staged|husky|scripts)"\s*:\s*\{/
-  const isPkgCheckLine = (text) => {
-    if (PKG_TOOL_OPEN.test(text)) return true
-    const m = /^\s*"([^"]+)"\s*:\s*(.*?),?\s*$/.exec(text)
-    return !!m && PKG_SCRIPT_KEY.test(m[1]) && !PKG_DEP_VALUE.test(m[2].replace(/^"|"$/g, ''))
-  }
-  const TEST_DEF = /^\s*(async\s+)?def\s+test\w*\s*\(|^\s*(it|test)\s*\(|^\s*func\s+Test\w+\s*\(/
-  const ASSERT = /\bassert\b|\bself\.assert\w+\(|\bexpect\s*\(|\bassert\w*\s*\(|\bt\.(Error|Fatal)f?\(/
-  const configRes = (Array.isArray(configGlobs) ? configGlobs : []).map(globToRegExp)
-  const ignoreRes = (Array.isArray(ignoreGlobs) ? ignoreGlobs : []).filter((g) => typeof g === 'string').map(globToRegExp)
-  const hits = []
-  for (const f of parseDiff(diffText)) {
-    if (!f.file) continue
-    if (f.file !== '.claude/devflow.json' && ignoreRes.some((re) => re.test(f.file))) continue
-    const testFile = isTestFile(f.file)
-    const testOrFixture = testFile || isFixtureFile(f.file)
-    // A deleted fixture file is one changed-existing-test hit; a deleted test file is the critical hit below.
-    if (f.deleted && testOrFixture && !testFile) {
-      hits.push({ file: f.file, line: 1, kind: 'changed-existing-test', text: f.file })
-    }
-    if (f.deleted && testFile) {
-      hits.push({ file: f.file, line: 0, kind: 'deleted test file', text: '' })
-      continue
-    }
-    if (configRes.some((re) => re.test(f.file)) && (f.added.length || f.removed.length || f.deleted)) {
-      const first = f.added[0] || f.removed[0] || { line: 0, text: '' }
-      hits.push({ file: f.file, line: first.line, kind: 'check configuration changed', text: first.text.trim() })
-    }
-    if (/(^|\/)package\.json$/.test(f.file) && !configRes.some((re) => re.test(f.file))) {
-      const first = f.added.find((l) => isPkgCheckLine(l.text)) || f.removed.find((l) => isPkgCheckLine(l.text))
-      if (first) hits.push({ file: f.file, line: first.line, kind: 'check configuration changed', text: first.text.trim() })
-    }
-    for (let i = 0; i < f.added.length && !isProse(f.file); i++) {
-      const a = f.added[i]
-      const checkText = testFile ? a.text : a.text.replace(stringsOrComments, (match, literal) => literal ? '""' : match)
-      for (const p of ADDED) {
-        if (p.re.test(checkText)) hits.push({ file: f.file, line: a.line, kind: p.kind, text: a.text.trim() })
-      }
-      if (/_test\.go$/.test(f.file) && GO_SKIP.test(a.text)) hits.push({ file: f.file, line: a.line, kind: 'skipped test', text: a.text.trim() })
-      if (testFile && HOLLOW.test(a.text)) hits.push({ file: f.file, line: a.line, kind: 'hollow assertion', text: a.text.trim() })
-      // "except ...:" with "pass" on the next added line
-      const next = f.added[i + 1]
-      if (/^\s*except\b[^:]*:\s*(#.*)?$/.test(checkText) && next && next.line === a.line + 1 && /^\s*(pass|\.\.\.)\s*(#.*)?$/.test(next.text)) {
-        hits.push({ file: f.file, line: a.line, kind: 'empty except', text: `${a.text.trim()} ${next.text.trim()}` })
-      }
-    }
-    if (testFile) {
-      const count = (lines, re) => lines.filter((l) => re.test(l.text)).length
-      const lostTests = count(f.removed, TEST_DEF) - count(f.added, TEST_DEF)
-      if (lostTests > 0) {
-        const first = f.removed.find((l) => TEST_DEF.test(l.text))
-        hits.push({ file: f.file, line: first.line, kind: `removed ${lostTests} test(s)`, text: first.text.trim() })
-      }
-      const lostAsserts = count(f.removed, ASSERT) - count(f.added, ASSERT)
-      if (lostAsserts > 0) {
-        const first = f.removed.find((l) => ASSERT.test(l.text))
-        hits.push({ file: f.file, line: first.line, kind: `removed ${lostAsserts} assertion(s)`, text: first.text.trim() })
-      }
-    }
-    // A changed or deleted line that existed before the branch, in a test or fixture file (QA files included).
-    // Blank lines, comment-only lines and lines that come back unchanged apart from whitespace are not changes.
-    if (testOrFixture && !f.deleted) {
-      const squash = (t) => t.replace(/\s+/g, '')
-      const kept = new Map()
-      for (const a of f.added) kept.set(squash(a.text), (kept.get(squash(a.text)) || 0) + 1)
-      for (const r of f.removed) {
-        const key = squash(r.text)
-        if (!key || COMMENT_ONLY.test(r.text)) continue
-        if (kept.get(key) > 0) {
-          kept.set(key, kept.get(key) - 1)
-          continue
-        }
-        hits.push({ file: f.file, line: r.line, kind: 'changed-existing-test', text: r.text.trim() })
-      }
-    }
-  }
-  return hits
-}
-
-// ---------------------------------------------------------------------------------------------
 // Priority and fix issues (pure)
-// ---------------------------------------------------------------------------------------------
 
-// Index of the first label of `list` the issue has. No priority label counts as the "normal" entry (the first
-// whose name ends in "normal"), or after every listed priority when the list has none.
 function priorityRank(names, list) {
   const order = Array.isArray(list) ? list : []
   const has = new Set(names || [])
@@ -1109,9 +879,6 @@ function priorityRank(names, list) {
   return normal !== -1 ? normal : order.length
 }
 
-// Dependencies first (inside the set), then priority, then issue number. A child pulls its open parents
-// forward: a parent's effective rank is the best rank among itself and everything that depends on it.
-// A cycle does not drop issues: the best remaining one is placed and the walk goes on.
 function orderIssues(issues, list) {
   const items = Array.isArray(issues) ? issues : []
   const byNum = new Map(items.map((i) => [i.number, i]))
@@ -1153,7 +920,6 @@ function orderIssues(issues, list) {
   return out
 }
 
-// A bug fix: a fix or bug type label, a gap label from /devflow:accept, a gap title, or a bug-template body.
 function isFixIssue(issue, config) {
   const names = (issue && issue.labels) || []
   const gapLabels = (config && config.accept && Array.isArray(config.accept.labels) ? config.accept.labels : ['type:gap'])
@@ -1164,7 +930,6 @@ function isFixIssue(issue, config) {
   return /^##\s+Introduced by\b/m.test(String((issue && issue.body) || ''))
 }
 
-// Deterministic risk: the issue's label, then escalation by touched paths. Unlabelled counts as high.
 function issueRisk(issue) {
   if (issue.labels?.includes(labels.riskHigh)) return 'high'
   if (issue.labels?.includes(labels.riskLow)) return 'low'
@@ -1194,7 +959,6 @@ function scopeFor(issue) {
   return (cfg.commitScope || '#{issue}').split('{issue}').join(String(issue.number))
 }
 
-// The stages get the title only. The body (the Select copy) can be cut or stale, so the agent reads the issue itself.
 function issueBlock(issue, how) {
   return `Issue #${issue.number}: ${issue.title}\n\nRead issue #${issue.number} in ${gh.owner}/${gh.repo} from GitHub ${how || 'with the GitHub MCP server'} (title, body, labels and comments) before anything else. GitHub is the source of truth for what the issue asks: if anything you are told here differs from the issue on GitHub, follow the issue.`
 }
@@ -1344,15 +1108,18 @@ function mapBranchResult(result, computed) {
   }
 }
 
+const ISSUE_CRITERIA = "The issue links no spec, so the issue text is the contract. Read its acceptance criteria."
+
+function criteriaStep(src, issueOnly = ISSUE_CRITERIA) {
+  if (src.kind === 'epic') return epicStep(src.n, EPIC_MCP)
+  if (src.kind === 'none') return issueOnly
+  return `Before anything else run \`git show ${baseRef}:${src.path}\` and read the whole spec. Then read the issue's acceptance criteria. The spec and issue are the source of truth for expected behaviour, not the current code.`
+}
+
 function planPrompt(issue, branch) {
-  const specPath = specPathFor(issue)
   const src = sourceFor(issue)
   const qaMode = nt.parallelQa === true
-  const step1 = src.kind === 'epic'
-    ? epicStep(src.n, EPIC_MCP)
-    : specPath
-    ? `Before anything else run \`git show ${baseRef}:${specPath}\` and read the whole spec. Then read the issue's acceptance criteria. The spec and issue are the source of truth for expected behaviour, not the current code.`
-    : `The issue links no spec, so the issue text is the contract. Read its acceptance criteria.`
+  const step1 = criteriaStep(src)
   return `Plan the work for GitHub issue #${issue.number} on branch ${branch} (already checked out). You only plan: do not edit code, do not commit, do not push. ${MCP_NOTE}
 
 devflow config:
@@ -1418,13 +1185,8 @@ function implementPrompt(issue, branch, planText, own) {
       : parents.length > 1
         ? `created from ${baseRef} with the branches of ${parentList(issue)} merged in, integration commit ${parentRef}`
         : `created from ${parentRef}`
-  const specPath = specPathFor(issue)
   const src = sourceFor(issue)
-  const step1 = src.kind === 'epic'
-    ? epicStep(src.n, EPIC_MCP)
-    : specPath
-    ? `Before anything else run \`git show ${baseRef}:${specPath}\` and read the whole spec. Then read the issue's acceptance criteria. The spec and issue are the source of truth for expected behaviour, not the current code.`
-    : `The issue links no spec, so the issue text is the contract. Read its acceptance criteria. The issue is the source of truth for expected behaviour, not the current code.`
+  const step1 = criteriaStep(src, `${ISSUE_CRITERIA} The issue is the source of truth for expected behaviour, not the current code.`)
   return `Implement GitHub issue #${issue.number} on branch ${branch} (already checked out, ${origin}). ${MCP_NOTE}
 
 devflow config:
@@ -1450,7 +1212,6 @@ Return: status, a short summary, the commits you made ("<sha> <message>"), files
 ${lockNote()}${COMMIT_STRUCTURE_NOTE}${qEnd(issue)}`
 }
 
-// Changelog fragments (changelog.fragmentsDir): the entry goes into <fragmentsDir>/<issue>.md, never into the changelog file.
 function fragmentPath(issue) {
   const dir = cfg.changelog && typeof cfg.changelog.fragmentsDir === 'string' ? cfg.changelog.fragmentsDir.trim().replace(/\/+$/, '') : ''
   return dir ? `${dir}/${issue.number}.md` : ''
@@ -1468,7 +1229,6 @@ function fragmentNote(issue) {
   return `\n   Changelog: add the entry for this change as the fragment \`${f}\` ("### <section>" headings with "- " bullets, the bullet ending " (#${issue.number})"). Never edit the changelog file \`${file}\`.`
 }
 
-// Fix issues: the PR must say why the bug happened.
 function rootCauseNote(issue) {
   if (!isFixIssue(issue, cfg)) return ''
   return `\n   This issue is a fix. Find the root cause before changing code, and return rootCause: cause (one or two sentences), introducedBy (the PR, commit or acceptance criterion that introduced it; check \`git log -S\` / \`git blame\` on the faulty lines and the issue's "Introduced by" section; "unknown" if not found) and whyMissed (why tests, review or acceptance did not catch it). The failing test first must reproduce the bug.`
@@ -1482,16 +1242,10 @@ function resumeNote(issue) {
   return `\n   This branch already has work from an earlier run of this issue that was blocked: ${JSON.stringify(r)}. Read it (\`git log -p ${parentRefFor(issue)}..HEAD\`), keep what still matches the spec, the issue and its Decisions, and change only what does not. A test that is already committed counts as the failing-test-first commit if it failed before its implementation; add a new failing test first for any new behaviour.`
 }
 
-// Dev half of a parallel Implement: the change only, no commits, hands off the QA files.
 function devModeBlock(issue, own) {
   const parentRef = parentRefFor(issue)
-  const specPath = specPathFor(issue)
   const src = sourceFor(issue)
-  const step1 = src.kind === 'epic'
-    ? epicStep(src.n, EPIC_MCP)
-    : specPath
-    ? `Before anything else run \`git show ${baseRef}:${specPath}\` and read the whole spec. Then read the issue's acceptance criteria. The spec and issue are the source of truth for expected behaviour, not the current code.`
-    : `The issue links no spec, so the issue text is the contract. Read its acceptance criteria.`
+  const step1 = criteriaStep(src)
   return `
 You are the dev half of a parallel pair. A QA agent is writing the tests for the "Test cases" rows at the same time, in the same checkout, in these files: ${JSON.stringify(own.qaFiles)}.
 
@@ -1536,8 +1290,6 @@ Instructions:
 Return status, tests (row id and test name), filesChanged (the files you created or edited), questions, and ${readReturn(src)}.${lockNote()}${qEnd(issue)}`
 }
 
-// What the plan agent read from CLAUDE.md and the plan: the commit rules, whether code, tests and docs go in
-// separate commits, and the plan's "Order of commits". The short path has no plan, so no order.
 function guideFor(plan) {
   const text = plan && typeof plan.plan === 'string' ? plan.plan : ''
   const m = /Order of commits[^\n]*(?:\n(?!#)[^\n]*)*/i.exec(text)
@@ -1588,7 +1340,6 @@ DEVFLOW_COMMIT_JSON
 \`\`\``
 }
 
-// The QA fix agent: fixes problems that sit in the QA agent's own test files, and only those.
 function qaFixPrompt(issue, branch, why, details, qaFiles) {
   const src = sourceFor(issue)
   return `You are the QA fix agent for issue #${issue.number} on branch ${branch} (already checked out). Reason: ${why}. ${MCP_NOTE}
@@ -1676,7 +1427,6 @@ ${verifyCfg.lock !== false ? `0. Take the shared devflow-verify.lock before star
 If you cannot run verification at all (server never started, tool unavailable), return ran=false with the reason in notes; a failure of the code under test is ran=true with pass=false steps.`
 }
 
-// The scan runs as a shipped script (bin/devflow-scan) in the checkout, so only the hits travel through the agent.
 const pluginRoot = String((args && args.pluginRoot) || '').replace(/\/+$/, '')
 const CONFIG_PATH = '.claude/devflow.json'
 
@@ -1687,7 +1437,6 @@ Run exactly: \`node "${pluginRoot}/bin/devflow-scan" ${parentRefFor(issue)} ${CO
 It prints one JSON object {scanned, hits, error?}. Return scanned and hits exactly as printed (every hit, unchanged) and error when present. If the command cannot be run at all, return scanned=false, hits=[] and the reason in error. Do not produce or print the diff yourself and do not judge the hits.`
 }
 
-// Hits the reviewer accepted as justified (same file and line).
 function acceptedHit(hit, accepted) {
   return (accepted || []).some((a) => a && a.file === hit.file && Number(a.line) === Number(hit.line))
 }
@@ -1930,13 +1679,7 @@ function restorePrompt() {
 Return its JSON and do nothing else.`
 }
 
-// ---------------------------------------------------------------------------------------------
 // Stage runners
-// ---------------------------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------------------------
-// Questions: decide or block
-// ---------------------------------------------------------------------------------------------
 
 const CHANGED_SCHEMA = {
   type: 'object',
@@ -1958,8 +1701,6 @@ const DECISIONS_SCHEMA = {
   required: ['ok', 'appended'],
 }
 
-// The next step for a result entry: answer, merge, sync, nothing or check by hand. Precedence for a PR: failing
-// checks, then conflict or behind, then a human merge (risk:high or decisions:review), then nothing.
 function nextStep(r, o) {
   if (!r) return 'check by hand'
   if (r.status === 'blocked') return Number(r.questionCount) > 0 ? 'answer' : 'check by hand'
@@ -2007,7 +1748,6 @@ function asQuestions(raw) {
 
 const plainText = (q) => String((q && q.text) || '').replace(/^\[(BA|QA|Dev)\] /, '')
 
-// The files of the branch's full diff against its parent ref (not the last commit), or null when they cannot be read.
 async function changedFilesFor(issue, branch, qs) {
   if (!branch) return null
   const answers = (qs || []).map((q, i) => `${i + 1}. ${oneLine(plainText(q))} -> ${oneLine(q.recommended)}`).join('\n')
@@ -2123,7 +1863,6 @@ async function runChecks(issue, state, round, positions) {
   return { ok: true, head: check.head }
 }
 
-// A fix invalidates all earlier passes, including builds the failed checks depend on.
 async function checkLoop(issue, branch, state) {
   const positions = cfg.checks.map((_, index) => index + 1)
   let retry
@@ -2184,7 +1923,6 @@ async function runFix(issue, branch, state, why, details, disputed) {
   return { ok: true, result: fix }
 }
 
-// Record any deviation from the QA fix agent's assigned test files.
 async function runQaFix(issue, branch, state, why, details) {
   phase('Implement')
   const asked = await withQuestions(
@@ -2252,7 +1990,6 @@ function merge(state, result) {
   state.outOfScope = state.outOfScope.concat(result.outOfScope || []).filter((x) => !done.has(String(x).trim()))
   state.touchesUi = state.touchesUi || result.touchesUi
   if (result.rootCause && result.rootCause.cause) state.rootCause = result.rootCause
-  // A later check of the same row (after a fix) replaces the earlier one.
   for (const m of Array.isArray(result.manualChecks) ? result.manualChecks : []) {
     state.manualChecks = state.manualChecks.filter((x) => x.rowId !== m.rowId).concat([m])
   }
@@ -2334,7 +2071,6 @@ async function runIssue(issue) {
   let branch = ''
   // True when the Claim stage added the authenticated user as assignee; only then do cleanups remove them.
   let assignedByRun = false
-  // Facts the final report states as they happened (the skill prints them, nothing is inferred later).
   const notes = []
   // The main loop reads these after a throw: the notes so far, whether the claim was won, whether cleanup started.
   issue.notes = notes
@@ -2478,7 +2214,6 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
     return retreat(stage, reason)
   }
 
-  // Claim: a lock on the issue, decided here from the claim comments the agent read back.
   phase('Implement')
   let claim
   try {
@@ -2543,7 +2278,6 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
     }
     issue.introducedBy = claim.introducedBy === true
   }
-  // The path is decided once, from the labels Claim read from GitHub.
   pathKind = pathFor(issue, cfg)
   let branching = true
   try {
@@ -2621,7 +2355,6 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
       log(`#${issue.number}: merged ${(integ.merged || []).join(', ') || baseRef} at ${integ.integrationSha.slice(0, 7)}.`)
     }
 
-    // Plan: posted on the issue; nobody approves it. Open questions are classified before any code is written.
     const srcAll = sourceFor(issue)
     const specPathForPlan = pathKind === 'short' ? '' : specPathFor(issue)
     const srcPlan = pathKind === 'short' ? { kind: 'none' } : srcAll
@@ -2674,7 +2407,6 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
       proceed(issue, 'Plan', `Ownership overlap: QA owns ${shared.join(', ')}.`)
     }
 
-    // Implement: QA tests and the change in parallel when the plan gives QA its own files, else one agent, test first.
     let impl
     // A resumed branch continues with one agent: the QA tests may already be committed there.
     if (nt.parallelQa === true && own.qaFiles.length && !made.resumed) {
@@ -2822,7 +2554,6 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
       }
     }
 
-    // Fix issues need a root cause for the PR: one round to supply it, then ship with "unknown".
     if (isFixIssue(issue, cfg) && !state.rootCause) {
       const fix = await runFix(
         issue,
@@ -2922,7 +2653,6 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
           .map((h) => ({ file: String(h.file), line: Number(h.line) || 0, kind: String(h.kind || ''), text: String(h.text || '') }))
       }
       if (hits.length) log(`#${issue.number}: weakened-checks scan: ${hits.map(hitLine).join('; ')}`)
-      // The plugin's reviewer agent (agents/reviewer.md) when available; the default subagent otherwise.
       const reviewOpts = { label: `review #${issue.number} (round ${round + 1})`, phase: 'Review', schema: REVIEW_SCHEMA, model: nt.reviewModel[issueRisk(issue) === 'low' ? 'low' : 'high'] }
       let review
       reviewRounds++
@@ -2992,7 +2722,6 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
         proceed(issue, 'Review', `Shipped open findings after ${nt.maxReviewRounds} fix round(s) for human review: ${blocking.map((f) => `${f.file}:${f.line}: ${f.problem}`).join(', ')} [needs human review]`)
         break
       }
-      // Findings in a QA file go to the QA fix agent, the others to the dev fix agent; one round, counted once.
       const items = blocking.map((f, i) => ({
         id: `F${i + 1}`,
         text: `- (F${i + 1}) [${f.severity}] ${f.file}:${f.line}: ${f.problem}\n  Suggested fix: ${f.fix}`,
@@ -3010,7 +2739,6 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
       }
     }
 
-    // Risk: label first, then deterministic escalation by touched paths.
     const reasonMatch = /^\s*Risk:\s*(?:low|high)\s*[-:\u2013\u2014]\s*(.+)$/im.exec(issue.body || '')
     const risk = { level: issueRisk(issue), reason: reasonMatch ? reasonMatch[1].trim() : '', escalation: '' }
     if (risk.level === 'high' && !risk.reason) risk.reason = `issue #${issue.number} has ${labels.riskHigh}`
@@ -3022,8 +2750,6 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
       risk.escalation = escalation
       log(`#${issue.number}: risk escalated to high: ${escalation}`)
     }
-    // Weakened checks that remain after review (accepted as justified), or a scan that could not see the whole diff.
-    // A verification that was required but could not run counts the same way.
     const weakReason = [
       (state.weakened || []).length
         ? `weakened checks kept after review: ${state.weakened.map(hitLine).join('; ')}`
@@ -3105,9 +2831,7 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
   }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Main
-// ---------------------------------------------------------------------------------------------
 
 const report = []
 
@@ -3125,7 +2849,6 @@ for (const s of selected.skipped) {
   log(`Skipped #${s.number}: ${s.reason}`)
   report.push({ issue: s.number, status: 'skipped', reason: s.reason })
 }
-// Deterministic on top of the Select prompt: needs-triage is never worked on; then dependencies, priority, number.
 const queue = []
 for (const i of selected.issues) {
   if ((i.labels || []).indexOf(labels.triage) !== -1) {

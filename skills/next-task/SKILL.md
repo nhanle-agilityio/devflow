@@ -64,7 +64,7 @@ Call the Workflow tool with name `devflow:next-task-engine` and this `args` obje
 }
 ```
 
-Fill `config` with the full parsed config object, and the other values from steps 1 and 2. For the execution call in isolated mode, pass only the retained issue IDs as `issues`, keep the original `limit`, and pass their `isolatedBranches` map as a JSON object. Omit the map for the planning call and for non-isolated runs. `runDate` is today's local date from `date +%Y-%m-%d`: the workflow cannot read the clock, and it dates `## Decisions` lines with it. `pluginRoot` is the plugin directory: the Review stage runs `bin/devflow-scan` from it (without it every PR is risk:high, because the weakened-checks scan cannot run).
+Fill `config` with the full parsed config object, and the other values from steps 1 and 2. For the execution call in isolated mode, pass only the retained issue IDs as `issues`, keep the original `limit`, and pass their `isolatedBranches` map as a JSON object. Omit the map for the planning call and for non-isolated runs. Use today's local date from `date +%Y-%m-%d` as `runDate` so the Workflow can date `## Decisions` lines. Set `pluginRoot` to the plugin directory. The Review stage's scan agent runs the standalone `bin/devflow-scan` CLI from that path in the checkout and returns its JSON output. A missing `pluginRoot` prevents the scan and raises the PR to `risk:high`.
 
 ## 4. Report
 
