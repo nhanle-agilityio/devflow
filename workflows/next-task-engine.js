@@ -1255,16 +1255,30 @@ function lockNote() {
   return `\n\nChecks with a lock: ${locked.map((c) => `${c.name} (lock "${c.lock}")`).join(', ')}: run them only through ${runCommand('check', [])} so the lock is held; never reset or migrate a shared service (database, emulator) by hand.`
 }
 
+function branchLookup(issue, computed = branchNameFor(issue, branchPattern)) {
+  const parent = parentsOf(issue).length === 1 ? parentsOf(issue)[0] : null
+  return {
+    number: issue.number,
+    branch: issue.resumeBranch || computed,
+    from: parentRefFor(issue),
+    parents: parent ? parent.branch : base,
+    prefix: issue.resumeBranch ? '' : `${branchTypeFor(issue)}/${issue.number}-`,
+    requireExisting: !!issue.resumeBranch,
+  }
+}
+
 function branchPrompt(issue, computed) {
   const parents = parentsOf(issue)
   const parent = parents.length === 1 ? parents[0] : null
-  const prefix = `${branchTypeFor(issue)}/${issue.number}-`
-  const options = ['--issue', issue.number, '--name', issue.resumeBranch || computed, '--remote', remote]
-  if (issue.resumeBranch) options.push('--require-existing')
+  const lookup = branchLookup(issue, computed)
+  const pinned = isolated ? args.isolatedBranches?.[issue.number] : null
+  const prefix = pinned ? '' : lookup.prefix
+  const options = ['--issue', issue.number, '--name', pinned?.branch || lookup.branch, '--remote', remote]
+  if (lookup.requireExisting || pinned?.exists) options.push('--require-existing')
   else options.push('--prefix', prefix)
   const command = (ref, branch) => runCommand('branch', options.concat(['--from', ref, '--parents', branch]))
-  return `Run exactly: \`${command(parentRefFor(issue), parent ? parent.branch : base)}\`
-Return its JSON and do nothing else.${issue.resumeBranch ? ' This resumes the existing PR branch.' : `
+  return `Run exactly: \`${command(lookup.from, lookup.parents)}\`
+Return its JSON and do nothing else.${issue.resumeBranch ? ' This resumes the existing PR branch.' : pinned ? ' Use the exact selected branch.' : `
 The CLI searches local branches (the same refs as git branch --list) and remote-tracking branches. A unique alternate that starts with "${prefix}" and has a commit using scope \`(#${issue.number})\` resumes without asking a question. The engine maps the result to matchedByName. A branch with another type prefix (${prefix.startsWith('fix/') ? 'feat' : 'fix'}/${issue.number}-) does not match. The hyphen after the issue number excludes ${prefix.split('/')[0]}/${issue.number}3- and ${prefix.split('/')[0]}/${issue.number}foo.`}
 The engine maps an aborted conflict to baseConflict=true. For the rest of the workflow, a commit-structure question is a suggestion; never ask it here.${parent ? `
 If the JSON identifies ${remote}/${parent.branch} as missing (its branch no longer exists on ${remote}), read PR #${parent.prNumber} with pull_request_read. ${MCP_NOTE}
@@ -2930,7 +2944,8 @@ const selected = await normalizedAgent(selectPrompt(), { label: 'select issues',
 if (!selected) {
   log('Selection agent failed; nothing was started.')
   phase('Report')
-  return [{ issue: 0, status: 'skipped', reason: 'Select: the selection agent failed.' }]
+  const skipped = [{ issue: 0, status: 'skipped', reason: 'Select: the selection agent failed.' }]
+  return isolated && args.planIsolated === true ? { issues: [], skipped } : skipped
 }
 
 for (const s of selected.skipped) {
@@ -2946,6 +2961,12 @@ for (const i of selected.issues) {
   } else queue.push(i)
 }
 if (!(chain && explicitIssues.length)) queue.splice(0, queue.length, ...orderIssues(queue, priorityList))
+if (isolated && args.planIsolated === true) {
+  return {
+    issues: queue.map((issue) => branchLookup({ ...issue, parents: parentsOf(issue).filter((parent) => !parent.inRun) })),
+    skipped: report,
+  }
+}
 log(queue.length ? `Candidates: ${queue.map((i) => '#' + i.number).join(', ')}; working on at most ${limit}, sequentially${chain ? ' as a lane (each stacked on the previous one)' : ''}.` : 'No eligible issues.')
 
 // Parents that shipped in this run: issue number -> {prNumber, branch}. Children stack on them.
@@ -2965,6 +2986,13 @@ for (const issue of queue) {
     log(`Skipped #${issue.number}: over limit (${limit})`)
     report.push({ issue: issue.number, status: 'skipped', reason: `over limit (${limit})` })
     continue
+  }
+  if (isolated && args.isolatedBranches) {
+    const pinned = args.isolatedBranches[issue.number]
+    if (!pinned || (issue.resumeBranch && issue.resumeBranch !== pinned.branch)) {
+      report.push({ issue: issue.number, status: 'skipped', reason: 'Setup: resume branch changed since worktree lookup, retry selection' })
+      continue
+    }
   }
   // Chain: an issue that did not ship does not stop the lane. The next one stacks on the last issue that
   // shipped, or starts from the base; only a real "Depends on" the failed issue skips it (resolved below).

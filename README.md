@@ -53,7 +53,7 @@ Eligible `risk:low` issues take a short path with a failing test first, then che
 
 With `/devflow:dispatch`, linear dependency links share a lane. Hub children (several children of one parent) and multi-parent children wait in `stacked` and start in parallel once their parents have open PRs with commits ahead of their base. Their work stacks on the parent branch, or on an integration commit when several parent PRs are open. Shared hotspots keep work in the same lane. For readiness, a `Depends on #n` dependency is satisfied when #n is closed, or is open, not `agent:blocked`, and has an open PR whose head is ahead of its base. This is separate from the merge gate's rule below.
 
-After approval, run `/devflow:autopilot #<epic>` to sync PRs, apply collaborator answers and start eligible lanes. The epic's plan comment shows waiting reasons, stalled work and the remaining agent budget. Run the command again after an interruption to resume from that comment. If GitHub MCP cannot read issue event history, Autopilot and Sync use authenticated `gh` for merge and conflict-label verification.
+After approval, run `/devflow:autopilot #<epic>` to sync PRs, apply collaborator answers and start eligible lanes. The epic's plan comment shows waiting reasons, stalled work and the remaining agent budget. Run the command again after an interruption to resume from that comment. Init and Doctor check issue event access for Sync conflict holds and Autopilot reopen history. If the selected GitHub MCP server lacks an event tool, authenticate `gh` for the project repository. Dispatch and Autopilot resume an idle lane in its existing worktree. A paused lane keeps its worktree.
 
 ## Install
 
