@@ -82,6 +82,27 @@ test('RV1.1 Doctor distinguishes completed App evidence, setup failure, unknown 
   assert.match(doctor, /read-only[^\n]*--fix/i);
 });
 
+test('RV1.1 split-base installs deploy identical review workflows and Doctor identifies validation failures', () => {
+  const [fresh, upgrade] = read('skills/init/SKILL.md').split('\n## Upgrade');
+  for (const phase of [fresh, upgrade]) {
+    assert.match(phase, /byte-identical[^\n]*review workflow[^\n]*default branch[^\n]*baseBranch/i);
+  }
+  const doctor = read('skills/doctor/SKILL.md');
+  assert.match(doctor, /workflow validation[^\n]*default branch[^\n]*baseBranch/i);
+  const result = helper().reviewSetup({ repository: REPO, enabled: true, runs: [{
+    status: 'completed', html_url: RUN,
+    logs: 'App token exchange failed: 401 Unauthorized - Workflow validation failed. The workflow file must exist and have identical content.',
+  }] });
+  assert.deepEqual(result, { status: 'fail', url: RUN, reason: 'Workflow validation failed' });
+});
+
+test('RV5.1 upgrade plans the review retry permission for unattended Sync', () => {
+  const upgrade = read('skills/init/SKILL.md').split('\n## Upgrade')[1];
+  assert.match(upgrade, /devflow-setup[^\n]*allow[^\n]*GitHub MCP prefix/i);
+  assert.match(upgrade, /\.claude\/settings\.json[^\n]*diff[^\n]*devflow-review/i);
+  assert.match(upgrade, /approved allow-list changes[^\n]*\.claude\/settings\.json/i);
+});
+
 function evaluate(expr, github, steps = {}, env = {}, failed = false) {
   const condition = expr.replace(/^\$\{\{\s*|\s*\}\}$/g, '');
   return new Function('github', 'steps', 'env', 'vars', 'always', 'cancelled', 'success', 'failure',
@@ -115,21 +136,24 @@ test('RV2.1 the copy and both callers isolate unrelated edits and review base ed
   }
 });
 
-async function gateVerdict(statuses, { ci = 'success', runs = [], retargetBeforeMerge = false } = {}) {
+async function gateVerdict(statuses, { ci = 'success', runs = [], retargetBeforeMerge = false, duringThreads, expectedReadCount = 1 } = {}) {
   const calls = [];
-  const listed = { ...PR, head: { ...PR.head, sha: PARENT } };
+  const listed = PR;
   const data = (value) => async () => ({ data: value });
   let reads = 0;
   const github = {
     paginate: async (fn, params) => (await fn(params)).data,
-    graphql: async () => ({ repository: { pullRequest: { reviewThreads: { nodes: [] } } } }),
+    graphql: async () => {
+      if (duringThreads) statuses = duringThreads;
+      return { repository: { pullRequest: { reviewThreads: { nodes: [] } } } };
+    },
     rest: {
       pulls: {
         list: data([listed]), listFiles: data([]),
-        get: () => ({ data: ++reads === 2 && retargetBeforeMerge ? { ...PR, base: { ref: 'stack/parent' } } : PR }),
+        get: async () => ({ data: ++reads === 2 && retargetBeforeMerge ? { ...PR, base: { ref: 'stack/parent' } } : PR }),
         merge: () => assert.fail('gate cannot merge after a retarget'),
       },
-      issues: { listForRepo: data([]) },
+      issues: { listForRepo: data([]), listComments: data([]) },
       repos: {
         compareCommitsWithBasehead: data({ behind_by: 0 }),
         listCommitStatusesForRef: async ({ ref }) => {
@@ -148,9 +172,10 @@ async function gateVerdict(statuses, { ci = 'success', runs = [], retargetBefore
   await gate({ github, context: { repo: { owner: 'acme', repo: 'shop' }, payload: {} },
     core: { summary, info() {}, warning: assert.fail, setFailed: assert.fail },
     config: { baseBranch: PR.base.ref, review: { github: true },
-      mergeGate: { enabled: true, dryRun: !retargetBeforeMerge, requiredChecks: [REVIEW, 'CI'] } },
+      mergeGate: { enabled: true, dryRun: !retargetBeforeMerge && !duringThreads, requiredChecks: [REVIEW, 'CI'] } },
   });
-  assert.deepEqual(calls, [PR.head.sha], 'read the fresh PR head');
+  assert.deepEqual(calls, Array(expectedReadCount).fill(PR.head.sha), 'read statuses on the fresh PR head');
+  if (retargetBeforeMerge) assert.match(row[2], /stacked on stack\/parent/);
   return row[1];
 }
 
@@ -165,7 +190,13 @@ test('RV2.2 a review pass must match the current PR and base, and the other chec
   assert.equal(await gateVerdict([pass]), 'would merge');
   assert.equal(await gateVerdict([pass], { ci: 'failure' }), 'skipped');
   assert.equal(await gateVerdict([status('failure', '1 critical, 0 warning', PR.base.ref, 8), pass]), 'would merge');
-  assert.equal(await gateVerdict([pass], { retargetBeforeMerge: true }), 'skipped');
+  assert.equal(await gateVerdict([pass], { retargetBeforeMerge: true, expectedReadCount: 2 }), 'deferred');
+});
+
+test('RV2.2 the gate rejects a pass superseded while reading review threads', async () => {
+  const pass = status('success', 'Review passed');
+  const pending = status('pending', 'Review in progress');
+  assert.equal(await gateVerdict([pass], { duringThreads: [pending, pass], expectedReadCount: 2 }), 'skipped');
 });
 
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
@@ -357,13 +388,31 @@ test('RV5.1 Sync requests one normal push for the exact retryable PR snapshot', 
     { action: 'skip' });
 });
 
-test('RV5.1 the retry command pushes one empty commit and resets the allowance after a code or base change', (t) => {
+function reviewRepo(t) {
   assert.ok(fs.existsSync(HELPER), 'Sync provides the empty-commit retry command');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devflow-review-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const work = path.join(dir, 'work');
   const remote = path.join(dir, 'remote.git');
-  const cmd = (cwd, file, args, input) => execFileSync(file, args, { cwd, input, encoding: 'utf8', stdio: 'pipe' }).trim();
+  const fixture = path.join(dir, 'api.json');
+  const cli = path.join(dir, 'gh');
+  fs.writeFileSync(cli, `#!${process.execPath}
+const assert = require('node:assert/strict');
+const state = JSON.parse(require('node:fs').readFileSync(process.env.DEVFLOW_REVIEW_API_FIXTURE, 'utf8'));
+const args = process.argv.slice(2);
+assert.equal(args[0], 'api');
+const endpoint = args.find((arg) => arg.startsWith('repos/'));
+if (endpoint === 'repos/acme/shop/pulls/7') {
+  console.log(JSON.stringify(state.pr));
+} else {
+  assert.equal(endpoint, 'repos/acme/shop/commits/' + state.pr.head.sha + '/statuses?per_page=100');
+  assert.ok(args.includes('--paginate') && args.includes('--slurp'));
+  console.log(JSON.stringify(state.pages));
+}
+`, { mode: 0o755 });
+  const env = { ...process.env, PATH: dir + path.delimiter + process.env.PATH, DEVFLOW_REVIEW_API_FIXTURE: fixture };
+  const cmd = (cwd, file, args, input) =>
+    execFileSync(file, args, { cwd, env, input, encoding: 'utf8', stdio: 'pipe' }).trim();
   const git = (...args) => cmd(work, 'git', args);
   cmd(dir, 'git', ['init', '--quiet', '--bare', remote]);
   cmd(dir, 'git', ['init', '--quiet', '-b', PR.head.ref, work]);
@@ -384,8 +433,17 @@ test('RV5.1 the retry command pushes one empty commit and resets the allowance a
     pr: { ...PR, head: { ...PR.head, sha }, base: { ...PR.base, ref: base } },
     status: { sha, statuses: [entry] },
   });
-  const retry = (initial, current = initial) => JSON.parse(cmd(work, process.execPath, [HELPER, 'retry'],
-    JSON.stringify({ repository: REPO, initial, current })));
+  const setApi = (pr, pages) => fs.writeFileSync(fixture, JSON.stringify({ pr, pages }));
+  const invoke = (command, input) => JSON.parse(cmd(work, process.execPath, [HELPER, command], JSON.stringify(input)));
+  const retry = (initial, current = initial, live = current) => {
+    setApi(live.pr, [live.status.statuses]);
+    return invoke('retry', { repository: REPO, initial, current });
+  };
+  return { cmd, dir, git, head, invoke, remote, remoteHead, retry, setApi, snapshot, work };
+}
+
+test('RV5.1 the retry command pushes one empty commit and resets the allowance after a code or base change', (t) => {
+  const { git, head, remoteHead, retry, snapshot, work } = reviewRepo(t);
   for (const entry of [status('pending', 'Review in progress'), status('failure', '1 critical, 0 warning'),
     status('failure', 'No verdict (retryable)', 'stale/base')]) {
     assert.deepEqual(retry(snapshot(head, PR.base.ref, entry)), { action: 'skip' });
@@ -411,6 +469,47 @@ test('RV5.1 the retry command pushes one empty commit and resets the allowance a
   git('commit', '-m', 'Change the code');
   git('push', 'project', PR.head.ref);
   assert.equal(retry(snapshot(remoteHead(), 'another/base')).action, 'pushed');
+});
+
+test('RV5.1 retry re-reads the PR and review status after preparing its empty commit', (t) => {
+  const { git, head, remoteHead, retry, snapshot } = reviewRepo(t);
+  const before = snapshot(head);
+  const closed = { ...before, pr: { ...before.pr, state: 'closed' } };
+  assert.deepEqual(retry(before, before, closed), { action: 'skip' });
+  assert.equal(remoteHead(), head);
+  assert.equal(git('rev-parse', 'HEAD^'), head, 'the branch changed after the commit was prepared');
+  const pending = snapshot(head, PR.base.ref, status('pending', 'Review in progress'));
+  assert.deepEqual(retry(before, before, pending), { action: 'skip' });
+  assert.equal(remoteHead(), head);
+});
+
+test('RV5.1 the guarded retry cannot recreate a branch deleted as the push connects', (t) => {
+  const { dir, git, head, remote, retry, snapshot } = reviewRepo(t);
+  const receive = path.join(dir, 'receive-pack');
+  fs.writeFileSync(receive, `#!/bin/sh
+git --git-dir="$1" update-ref -d refs/heads/${PR.head.ref} ${head} || exit 1
+exec git receive-pack "$1"
+`, { mode: 0o755 });
+  git('config', 'remote.project.receivepack', receive);
+  const evidence = snapshot(head);
+  assert.deepEqual(retry(evidence), { action: 'skip' });
+  assert.equal(git('ls-remote', '--heads', remote, PR.head.ref), '');
+});
+
+test('RV5.1 Sync selects the newest trusted review from paginated status history for a shared head', (t) => {
+  const { head, invoke, remoteHead, setApi, snapshot } = reviewRepo(t);
+  const { pr } = snapshot(head);
+  const other = status('success', 'Review passed', PR.base.ref, 8);
+  const untrusted = { ...status('pending', 'Review in progress'), creator: { login: 'different[bot]' } };
+  setApi(pr, [[other, untrusted], [retryable, status('pending', 'Review in progress')]]);
+  const sync = read('skills/sync/SKILL.md');
+  assert.match(sync, /devflow-review[^\n]*status/);
+  const history = invoke('status', { repository: REPO, pr });
+  const evidence = { pr, status: history };
+  assert.deepEqual(history, { sha: head, statuses: [other, retryable, status('pending', 'Review in progress')] });
+  const retried = invoke('retry', { repository: REPO, initial: evidence, current: evidence });
+  assert.equal(retried.action, 'pushed');
+  assert.equal(retried.sha, remoteHead());
 });
 
 test('RV6.1 a clean merge of the event base tip carries its first parent’s current-base pass', async () => {
