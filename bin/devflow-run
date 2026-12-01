@@ -3,8 +3,9 @@
 // devflow-run: deterministic steps for the next-task engine. Node, no dependencies.
 // Usage: devflow-run check [--config .claude/devflow.json] [--only <position,...>]
 //        devflow-run branch --issue <n> --name <branch> --from <ref> [--parents <ref,...>] [--remote origin]
-//        devflow-run branch --locate --issue <n> --name <branch> --from <ref> [--prefix <prefix>]
+//        devflow-run branch --locate --issue <n> --name <branch> --from <ref> [--prefix <prefix>] [--retry-branch <branch>]
 //        devflow-run worktree reserve|release --path <absolute path>
+//        devflow-run worktree setup
 //        devflow-run worktree launch --path <path> --branch <branch> --lane <n> --issues <n,...> [--plugin-dir <dir>]
 //        devflow-run merge --issue <n> --ref <ref>
 //        devflow-run baseline --save --branch <branch>
@@ -13,8 +14,9 @@
 //                                             names a lock held during the red check)
 //        devflow-run push --branch <branch> [--remote origin] [--head <sha>] [--expected-remote-head <sha> --retry-commit <sha>]
 //        devflow-run pr-body [--template <path>] < payload.json
-//        devflow-run lock acquire --name <name> [--wait <seconds>]
-//        devflow-run lock release --name <name>
+//        devflow-run lock acquire --name <name> [--wait <seconds>] [--owner-pid <pid>]
+//        devflow-run lock release|renew --name <name> --token <token>
+//        devflow-run lock serve|stop --name verify --token <token>
 //        devflow-run park --issue <n> --stage <stage>   (stashes uncommitted work as "devflow #<n> blocked at <stage>")
 // check: a check with "lock": "<name>" holds that lock while it runs.
 // Prints one JSON object. Exit 1 means the operation could not run.
@@ -44,13 +46,15 @@ function readConfig(file) {
   }
 }
 
-function runCheck({ name, run: command, timeoutSeconds = DEFAULT_TIMEOUT }, cwd) {
+function runCheck({ name, run: command, timeoutSeconds = DEFAULT_TIMEOUT }, cwd, lease) {
   return new Promise((resolve, reject) => {
     const start = performance.now();
-    const child = spawn('/bin/sh', ['-c', 'exec /bin/sh -c "$1" 2>&1', 'devflow-run', command], {
+    // A locked command cannot start until its process group is durably associated with its lease.
+    const gate = lease ? 'IFS= read -r start || exit 125; ' : '';
+    const child = spawn('/bin/sh', ['-c', gate + 'exec /bin/sh -c "$1" 2>&1', 'devflow-run', command], {
       detached: true,
       cwd,
-      stdio: ['ignore', 'pipe', 'ignore'],
+      stdio: [lease ? 'pipe' : 'ignore', 'pipe', 'ignore'],
     });
     let timedOut = false;
     let tail = [''];
@@ -73,7 +77,8 @@ function runCheck({ name, run: command, timeoutSeconds = DEFAULT_TIMEOUT }, cwd)
         child.stdout.destroy();
       }, Math.max(1, Math.min(deadline - performance.now(), 2 ** 31 - 1)));
     }
-    scheduleTimeout();
+    if (Number.isFinite(deadline)) scheduleTimeout();
+    let monitor;
     child.once('error', (error) => {
       if (['EACCES', 'EPERM', 'ENOENT'].includes(error.code)) {
         error.requirement = { code: error.code, detail: `Cannot start check shell: ${error.message}` };
@@ -82,9 +87,34 @@ function runCheck({ name, run: command, timeoutSeconds = DEFAULT_TIMEOUT }, cwd)
     });
     child.once('close', (exitCode) => {
       clearTimeout(timer);
+      clearInterval(monitor);
       if (tail.at(-1) === '') tail.pop();
       resolve({ name, command, exitCode, timedOut, durationMs: Math.round(performance.now() - start), outputTail: tail.slice(-60).join('\n') });
     });
+    if (lease) {
+      child.stdin.on('error', reject);
+      child.once('spawn', () => {
+        try {
+          registerLeaseGroup(lease, child.pid);
+          if (lease.server) {
+            monitor = setInterval(() => {
+              const held = readLease(lease.name)?.lease;
+              if (held?.token !== lease.token || held.stopping || !ownerAlive(held.owner)) {
+                try {
+                  process.kill(-child.pid, 'SIGKILL');
+                } catch (error) {
+                  if (error.code !== 'ESRCH') reject(error);
+                }
+              }
+            }, 1000);
+          }
+          child.stdin.end('\n');
+        } catch (error) {
+          child.stdin.end();
+          reject(error);
+        }
+      });
+    }
   });
 }
 
@@ -171,7 +201,9 @@ function repoPath(file) {
       }
     }
     const relative = path.relative(topLevel, absolute);
-    if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) value = relative.split(path.sep).join('/');
+    if (relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) {
+      value = relative.split(path.sep).join('/');
+    }
   }
   while (value.startsWith('./')) value = value.slice(2);
   return value;
@@ -209,6 +241,11 @@ function canonicalPath(directory) {
 }
 
 function runWorktree([action, ...args]) {
+  if (action === 'setup' && !args.length) {
+    const cwd = git('rev-parse', '--show-toplevel').trimEnd();
+    const commands = readConfig(path.join(cwd, CONFIG_PATH)).worktree?.setup ?? [];
+    return setupCheckout(commands, cwd).then(() => ({ ok: true }));
+  }
   if (!['reserve', 'release', 'launch'].includes(action)) throw new Error('Expected worktree reserve, release or launch');
   const options = optionsFor(args, action === 'launch' ? ['path', 'branch', 'lane', 'issues', 'plugin-dir'] : ['path']);
   if (!path.isAbsolute(options.path ?? '')) throw new Error('Expected an absolute worktree path');
@@ -354,8 +391,9 @@ function runBaseline(args) {
 }
 
 function runBranch(args) {
-  const options = optionsFor(args, ['issue', 'name', 'from', 'parents', 'remote', 'prefix'], ['require-existing', 'locate']);
-  const protectedName = protectedMatcher(readConfig(CONFIG_PATH));
+  const options = optionsFor(args, ['issue', 'name', 'from', 'parents', 'remote', 'prefix', 'retry-branch'], ['require-existing', 'locate']);
+  const config = readConfig(CONFIG_PATH);
+  const protectedName = protectedMatcher(config);
   const issue = options.issue;
   if (!/^[1-9]\d*$/.test(issue ?? '')) throw new Error('Expected a positive issue number');
   let branch = checkRefName(options.name);
@@ -380,26 +418,54 @@ function runBranch(args) {
   const from = options.from.startsWith(`${remote}/`) ? `refs/remotes/${options.from}` : options.from;
   const start = commitFor(from);
   if (!start) return { ok: false, error: `Starting ref does not exist: ${options.from}`, missingRef: options.from };
+  const parentSha = parents.length === 1 && parents[0] !== config.baseBranch && from === remoteRef(parents[0]) ? start : null;
   const parentCommits = parents.map((parent) => {
-    const sha = commitFor(remoteRef(parent));
+    const sha = parentSha ?? commitFor(remoteRef(parent));
     if (!sha) throw new Error(`Parent ref does not exist: ${remote}/${parent}`);
     return sha;
   });
   function ownCommits(sha) {
     return git('log', '--no-merges', '--format=%h %s', sha, '--not', start, ...parentCommits, '--').trim().split('\n').filter(Boolean);
   }
+  const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const scopePattern = config.commitScope ?? '#{issue}';
+  const scope = scopePattern.replaceAll('{issue}', issue);
+  const issueCommit = new RegExp(`^[a-f0-9]+ [a-z][a-z0-9-]*\\(#${issue}\\)!?:`, 'i');
+  const configuredCommit = new RegExp(`^[a-f0-9]+ [a-z][a-z0-9-]*\\(${escape(scope)}\\)!?:`, 'i');
+  const pattern = config.branchPattern ?? '{type}/{issue}-{slug}';
+  const issueName = pattern.includes('{issue}') && new RegExp('^' + pattern.split(/(\{type\}|\{issue\}|\{slug\})/).map((part) => (
+    part === '{type}' ? '(?:feat|fix|chore|docs|refactor|test)' : part === '{issue}' ? issue : part === '{slug}' ? '(?:[a-z0-9]+(?:-[a-z0-9]+)*)?' : escape(part)
+  )).join('') + '$');
+  const issueRef = (name) => `refs/devflow/issues/${issue}/${createHash('sha256').update(name).digest('hex')}`;
+  const ancestor = (before, after) => gitResult('merge-base', '--is-ancestor', before, after).status === 0;
+  const retry = options['retry-branch'];
+  let verifiedRetry = false;
+  if (retry && (!options['require-existing'] || retry === branch) && !retry.startsWith('-') && !protectedName(retry) && !parents.includes(retry) &&
+      gitResult('check-ref-format', localRef(retry)).status === 0) {
+    const saved = commitFor(issueRef(retry));
+    const local = commitFor(localRef(retry));
+    const tracking = commitFor(remoteRef(retry));
+    const tip = !local || (tracking && ancestor(local, tracking)) ? tracking : local;
+    const diverged = local && tracking && !ancestor(local, tracking) && !ancestor(tracking, local);
+    const scopeIdentifiesIssue = scopePattern.includes('{issue}') || issueName && issueName.test(retry);
+    if (tip && !diverged && ((saved && ancestor(saved, tip)) || ownCommits(tip).some((commit) =>
+      issueCommit.test(commit) || (scopeIdentifiesIssue && configuredCommit.test(commit))))) {
+      branch = retry;
+      verifiedRetry = true;
+    }
+  }
+  if (retry && options['require-existing'] && !verifiedRetry) throw new Error(`Could not verify retry branch: ${retry}`);
 
   let local = commitFor(localRef(branch));
   let tracking = commitFor(remoteRef(branch));
   if (!local && !tracking && options['require-existing']) throw new Error(`Branch does not exist: ${branch}`);
   if (!local && !tracking && prefix) {
-    const scoped = new RegExp(`^[a-f0-9]+ [a-z][a-z0-9-]*\\(#${issue}\\)!?:`, 'i');
     const candidates = new Set();
     const refs = git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads', `refs/remotes/${remote}`);
     for (const line of refs.trim().split('\n')) {
       const [ref, sha] = line.split(' ');
       const name = ref.replace(ref.startsWith('refs/heads/') ? 'refs/heads/' : `refs/remotes/${remote}/`, '');
-      if (name.startsWith(prefix) && !protectedName(name) && ownCommits(sha).some((commit) => scoped.test(commit))) {
+      if (name.startsWith(prefix) && !protectedName(name) && ownCommits(sha).some((commit) => issueCommit.test(commit))) {
         candidates.add(name);
       }
     }
@@ -412,7 +478,10 @@ function runBranch(args) {
     }
   }
 
-  if (options.locate) return { ok: true, branch, exists: !!(local || tracking), worktree: locateBranchWorktree(localRef(branch)) };
+  if (options.locate) return {
+    ok: true, branch, exists: !!(local || tracking), worktree: locateBranchWorktree(localRef(branch)),
+    ...(verifiedRetry ? { retryBranch: branch } : {}),
+  };
 
   const action = local || tracking ? 'resumed' : 'created';
   let remoteAhead = false;
@@ -446,7 +515,9 @@ function runBranch(args) {
     if (!files.length) throw new Error(merge.stderr.trim() || `Could not merge ${remote}/${parent}`);
     conflicts.push({ parent, files });
   }
-  return { ok: true, branch, action, head: commitFor('HEAD'), commits, conflicts, ...(baselineSha ? { baselineSha } : {}) };
+  const head = commitFor('HEAD');
+  git('update-ref', issueRef(branch), head);
+  return { ok: true, branch, action, head, commits, conflicts, ...(baselineSha ? { baselineSha } : {}), ...(parentSha ? { parentSha } : {}) };
 }
 
 function runRestore(args) {
@@ -565,18 +636,23 @@ function runPrBody(args) {
   return { ok: true, title, body: body.join('\n\n') };
 }
 
-async function checkRed(sha, setup, testCommand) {
+async function setupCheckout(commands, cwd, lease) {
+  if (!Array.isArray(commands) || commands.some((run) => typeof run !== 'string' || !run.trim())) {
+    throw new Error('Invalid worktree.setup: expected an array of commands');
+  }
+  for (const run of commands) {
+    const result = await runCheck({ run }, cwd, lease);
+    if (result.exitCode !== 0) throw new Error(`Worktree setup failed: ${run}\n${result.outputTail}`.trimEnd());
+  }
+}
+
+async function checkRed(sha, setup, testCommand, lease) {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'devflow-red-'));
   const checkout = path.join(temporary, 'checkout');
   try {
     git('worktree', 'add', '--detach', checkout, sha);
-    for (const run of setup) {
-      const result = await runCheck({ run }, checkout);
-      if (result.exitCode !== 0) {
-        throw new Error(`Red check setup failed: ${run}\n${result.outputTail}`.trimEnd());
-      }
-    }
-    const result = await runCheck({ run: testCommand }, checkout);
+    await setupCheckout(setup, checkout, lease);
+    const result = await runCheck({ run: testCommand }, checkout, lease);
     if (result.exitCode === null) {
       throw new Error(`Red check ${result.timedOut ? 'timed out' : 'was interrupted'}\n${result.outputTail}`.trimEnd());
     }
@@ -608,7 +684,10 @@ async function runCommit() {
     throw new Error('Invalid commit payload');
   }
 
-  const qaFiles = rawQa.map(repoPath);
+  const qaFiles = rawQa.map((file) => path.posix.normalize(repoPath(file)));
+  if (qaFiles.some((file) => path.isAbsolute(file) || file === '.' || file === '..' || file.startsWith('../'))) {
+    throw new Error('QA paths must be inside the repository');
+  }
   const devFiles = rawDev.map(repoPath);
   const listed = new Set([...qaFiles, ...devFiles]);
   const changed = new Set(dirtyFiles());
@@ -635,77 +714,244 @@ async function runCommit() {
   commit(separate ? devFiles.filter((file) => !isDoc(file)) : devFiles, `${type}(${scope}): ${title}`);
   if (separate) commit(devFiles.filter(isDoc), `docs(${scope}): docs for ${title}`);
   if (testSha) {
-    const red = await withLock(testLock, DEFAULT_TIMEOUT, () => checkRed(testSha, setup, testCommand));
+    const files = qaFiles.map((file) => "'" + (file.startsWith('-') ? './' + file : file).replaceAll("'", "'\\''") + "'").join(' ');
+    const command = testCommand.replace(/\{files\}/g, () => files);
+    const red = await withLock(testLock, DEFAULT_TIMEOUT, (lease) => checkRed(testSha, setup, command, lease));
     if (red.busy) throw new Error(`Red check lock "${testLock}" was busy (held since ${red.heldSince})`);
     Object.assign(result, red);
   }
   return result;
 }
 
-async function runLock([action, ...args]) {
-  if (action !== 'acquire' && action !== 'release') throw new Error('Expected lock acquire or release');
-  const { name, wait = String(DEFAULT_TIMEOUT) } = optionsFor(args, action === 'acquire' ? ['name', 'wait'] : ['name']);
-  if (!name || !LOCK_NAME.test(name)) throw new Error('Invalid lock name');
-  if (!/^\d+$/.test(wait) || !Number.isSafeInteger(Number(wait) * 1000)) {
-    throw new Error('Expected --wait in non-negative whole seconds');
-  }
-  if (action === 'release') {
-    releaseLock(name);
-    return { ok: true, acquired: false };
-  }
-  return acquireLock(name, Number(wait));
+const LEASE_HEARTBEAT = 60_000;
+const TOKEN = /^[0-9a-f-]{36}$/;
+
+function processInfo(pid) {
+  // The start time keeps a reused PID from adopting a dead owner's lease.
+  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'ppid=,stat=,lstart=,args='], { encoding: 'utf8' });
+  const row = ps.stdout?.trim().match(/^(\d+)\s+(\S+)\s+(\S+\s+\S+\s+\d+\s+\S+\s+\d+)\s+(.+)$/);
+  if (!row) return null;
+  const [, parent, state, started, command] = row;
+  return { pid, parent: Number(parent), state, started, command };
 }
 
-function lockPath(name) {
-  return path.join(git('rev-parse', '--git-common-dir').trimEnd(), `devflow-${name}.lock`);
-}
-
-function releaseLock(name) {
-  try {
-    fs.rmdirSync(lockPath(name));
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
-}
-
-async function acquireLock(name, waitSeconds) {
-  const lock = lockPath(name);
-  const deadline = performance.now() + waitSeconds * 1000;
-  while (true) {
-    try {
-      fs.mkdirSync(lock);
-      return { ok: true, acquired: true };
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
+function lockOwner(pid) {
+  const fallback = pid ?? process.ppid;
+  let info = processInfo(fallback);
+  if (pid === undefined) {
+    // Bash invocations are short-lived. A Claude CLI ancestor owns the operation across tool calls.
+    for (let child = info; child && child.pid > 1; child = processInfo(child.parent)) {
+      if (/^(?:\S*\/)?claude(?:\s|$)|^(?:\S*\/)?node\s+\S*(?:\/claude|\/claude-code\/cli\.js)(?:\s|$)/.test(child.command)) {
+        info = child;
+        break;
+      }
     }
-    const held = fs.lstatSync(lock, { throwIfNoEntry: false });
-    if (!held) continue;
-    if (!held.isDirectory()) throw new Error(`Lock path is not a directory: ${lock}`);
-    if (Date.now() - held.mtimeMs > 30 * 60 * 1000) {
-      releaseLock(name);
+  }
+  if (!info && ownerAlive({ pid: fallback })) return { pid: fallback, started: null };
+  if (!info || info.state.includes('Z')) throw new Error('Cannot verify the lock owner process');
+  return { pid: info.pid, started: info.started };
+}
+
+function ownerAlive({ pid, started }) {
+  const info = processInfo(pid);
+  if (info) return (!started || info.started === started) && !info.state.includes('Z');
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+}
+
+function groupAlive(group) {
+  if (!group) return false;
+  try {
+    process.kill(-group, 0);
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+  // A zombie cannot hold the resource, even if its parent has not reaped it yet.
+  const ps = spawnSync('ps', ['-axo', 'pgid=,stat='], { encoding: 'utf8' });
+  return ps.status !== 0 || ps.stdout.trim().split('\n').some((line) => {
+    const [pgid, state] = line.trim().split(/\s+/);
+    return Number(pgid) === group && !state.includes('Z');
+  });
+}
+
+function lockRef(name) {
+  return `refs/devflow/locks/${name}`;
+}
+
+function readLease(name) {
+  const ref = gitResult('rev-parse', '--verify', '--quiet', lockRef(name));
+  if (ref.status === 1 && !ref.stderr) return null;
+  if (ref.status !== 0) throw new Error(ref.stderr.trim() || 'Cannot read lock ref');
+  const sha = ref.stdout.trim();
+  const lease = JSON.parse(git('cat-file', 'blob', sha));
+  if (!TOKEN.test(lease.token) || !Number.isSafeInteger(lease.owner?.pid) || lease.owner.pid < 1 ||
+      (lease.owner.started !== null && typeof lease.owner.started !== 'string') ||
+      !Number.isFinite(lease.acquiredAt) || !Number.isFinite(lease.renewedAt) ||
+      (lease.group !== undefined && (!Number.isSafeInteger(lease.group) || lease.group < 1))) {
+    throw new Error(`Invalid lock lease: ${name}`);
+  }
+  return { sha, lease };
+}
+
+function swapLease(name, previous, lease) {
+  const update = ['-c', 'core.filesRefLockTimeout=1000', 'update-ref'];
+  if (lease) {
+    const sha = execFileSync('git', ['hash-object', '-w', '--stdin'], { input: JSON.stringify(lease), encoding: 'utf8' }).trim();
+    update.push(lockRef(name), sha, previous?.sha ?? '0'.repeat(sha.length));
+  } else {
+    update.push('-d', lockRef(name), previous.sha);
+  }
+  const result = gitResult(...update);
+  if (result.status === 0) return true;
+  if (readLease(name)?.sha === previous?.sha) throw new Error(result.stderr.trim() || 'Cannot update lock ref');
+  return false;
+}
+
+function updateLease(name, token, transition) {
+  while (true) {
+    const previous = readLease(name);
+    if (previous?.lease.token !== token) return false;
+    const lease = transition(previous.lease);
+    if (lease === undefined) return false;
+    if (swapLease(name, previous, lease)) return true;
+  }
+}
+
+function renewLease(name, token) {
+  return updateLease(name, token, (lease) =>
+    ownerAlive(lease.owner) ? { ...lease, renewedAt: Date.now() } : undefined);
+}
+
+function releaseLock(name, token) {
+  return updateLease(name, token, (lease) => groupAlive(lease.group) ? undefined : null);
+}
+
+function registerLeaseGroup({ name, token }, group) {
+  const registered = updateLease(name, token, (lease) =>
+    !lease.stopping && ownerAlive(lease.owner) && !groupAlive(lease.group) ? { ...lease, group } : undefined);
+  if (!registered) throw new Error(`Cannot start a command under lock "${name}"`);
+}
+
+async function acquireLock(name, waitSeconds, owner) {
+  const acquiredAt = Date.now();
+  const lease = { token: randomUUID(), owner, acquiredAt, renewedAt: acquiredAt };
+  const deadline = performance.now() + waitSeconds * 1000;
+  // Releases from older installations are tokenless. An old directory has no owner evidence.
+  const legacy = path.join(git('rev-parse', '--git-common-dir').trimEnd(), `devflow-${name}.lock`);
+  while (true) {
+    const held = readLease(name);
+    const oldLock = fs.lstatSync(legacy, { throwIfNoEntry: false });
+    if (!oldLock && (!held || (!ownerAlive(held.lease.owner) && !groupAlive(held.lease.group)))) {
+      lease.acquiredAt = lease.renewedAt = Date.now();
+      if (swapLease(name, held, lease)) return { ok: true, acquired: true, token: lease.token };
       continue;
     }
     const remaining = deadline - performance.now();
-    if (remaining <= 0) return { ok: true, acquired: false, heldSince: held.mtime.toISOString() };
+    if (remaining <= 0) {
+      return {
+        ok: true, acquired: false,
+        heldSince: oldLock?.mtime.toISOString() ?? new Date(held.lease.acquiredAt).toISOString(),
+        ...(held ? { renewedAt: new Date(held.lease.renewedAt).toISOString() } : {}),
+      };
+    }
     await delay(Math.min(1000, remaining));
   }
 }
 
+async function keepLease(name, token) {
+  while (true) {
+    const held = readLease(name)?.lease;
+    if (held?.token !== token) return;
+    if (!ownerAlive(held.owner)) {
+      releaseLock(name, token);
+      return;
+    }
+    if (!renewLease(name, token)) continue;
+    await new Promise((resolve) => {
+      const timer = setInterval(() => {
+        clearInterval(timer);
+        resolve();
+      }, LEASE_HEARTBEAT);
+    });
+  }
+}
+
+async function stopLeaseGroup(name, token) {
+  if (!updateLease(name, token, (lease) => ({ ...lease, stopping: true }))) return false;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const held = readLease(name)?.lease;
+    if (held?.token !== token || !groupAlive(held.group)) return true;
+    await delay(100);
+  }
+  return false;
+}
+
+async function runLock([action, ...args]) {
+  const acquire = action === 'acquire';
+  if (!acquire && !['release', 'renew', 'keep', 'serve', 'stop'].includes(action)) {
+    throw new Error('Expected lock acquire, release, renew, serve or stop');
+  }
+  const { name, wait = String(DEFAULT_TIMEOUT), token, 'owner-pid': pid } =
+    optionsFor(args, acquire ? ['name', 'wait', 'owner-pid'] : ['name', 'token']);
+  if (!name || !LOCK_NAME.test(name)) throw new Error('Invalid lock name');
+  if (acquire) {
+    if (!/^\d+$/.test(wait) || !Number.isSafeInteger(Number(wait) * 1000)) {
+      throw new Error('Expected --wait in non-negative whole seconds');
+    }
+    if (pid !== undefined && (!/^[1-9]\d*$/.test(pid) || !Number.isSafeInteger(Number(pid)))) {
+      throw new Error('Expected --owner-pid to be a positive process ID');
+    }
+    const result = await acquireLock(name, Number(wait), lockOwner(pid === undefined ? undefined : Number(pid)));
+    if (result.acquired) {
+      const keeper = spawn(process.execPath, [__filename, 'lock', 'keep', '--name', name, '--token', result.token], {
+        detached: true, stdio: 'ignore',
+      });
+      await new Promise((resolve, reject) => {
+        keeper.once('spawn', resolve);
+        keeper.once('error', reject);
+      }).catch((error) => {
+        releaseLock(name, result.token);
+        throw error;
+      });
+      keeper.unref();
+    }
+    return result;
+  }
+  if (!TOKEN.test(token ?? '')) throw new Error('Expected a lock owner --token');
+  if (action === 'release') return { ok: true, acquired: false, released: releaseLock(name, token) };
+  if (action === 'renew') return { ok: true, renewed: renewLease(name, token) };
+  if (action === 'keep') {
+    await keepLease(name, token);
+    return { ok: true };
+  }
+  if (name !== 'verify') throw new Error('Server operations require the Verify lock');
+  if (action === 'stop') return { ok: true, stopped: await stopLeaseGroup(name, token) };
+  const server = readConfig(CONFIG_PATH).verify?.devServer?.run;
+  if (typeof server !== 'string' || !server.trim()) throw new Error('No Verify dev server command is configured');
+  return runCheck({ run: server, timeoutSeconds: Infinity }, undefined, { name, token, server: true }).then((result) => ({ ok: true, ...result }));
+}
+
 async function withLock(name, waitSeconds, fn) {
   if (!name) return fn();
-  const lock = await acquireLock(name, waitSeconds);
+  const lock = await acquireLock(name, waitSeconds, lockOwner(process.pid));
   if (!lock.acquired) return { busy: true, heldSince: lock.heldSince };
+  const timer = setInterval(() => renewLease(name, lock.token), LEASE_HEARTBEAT);
   try {
-    return await fn();
+    return await fn({ name, token: lock.token });
   } finally {
-    releaseLock(name);
+    clearInterval(timer);
+    if (!releaseLock(name, lock.token)) throw new Error(`Could not release lock "${name}" while its command is still running`);
   }
 }
 
 async function runLockedCheck(check) {
   const { name, run: command, lock, timeoutSeconds = DEFAULT_TIMEOUT } = check;
   const start = performance.now();
-  const result = await withLock(lock, timeoutSeconds, () => runCheck(check));
+  const result = await withLock(lock, timeoutSeconds, (lease) => runCheck(check, undefined, lease));
   if (result.busy) {
     return {
       name, command, lock, exitCode: null, timedOut: true, durationMs: Math.round(performance.now() - start),

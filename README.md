@@ -85,25 +85,26 @@ For 3.6.0, run `/devflow:init --upgrade`. Reusable installs pin callers to `v3.6
 | The run handles | You handle |
 | --- | --- |
 | Safe, reversible recommendations go into `## Decisions` on the issue and the PR gets `decisions:review`. | Type an answer only for blocked questions (see the block list below) and questions without a recommendation. Changes to contracts, risk or criteria are decided and flagged; you review and merge the `risk:high` PR. Use `/devflow:answer #<n> accept` to take all eligible recommendations. |
-| It resumes matching branches (prefix `<type>/<issue>-`) and handles base conflicts in Integrate when the issue covers the behavior. | Resolve conflicts involving behavior outside the issue and approve changes to contracts or risk. |
+| It prefers a verified retry branch after a title change, then falls back to ordinary branch discovery, including the `<type>/<issue>-` prefix. It handles base conflicts in Integrate when the issue covers the behavior. | Resolve conflicts involving behavior outside the issue and approve changes to contracts or risk. |
 | It pushes its feature branch and opens the PR. | Review and merge `risk:high` PRs and handle protected-branch changes. |
 
 The Next column tells you what to do after each issue. The `devflow-claim` marker lets one run claim an issue at a time. The run can claim an unassigned issue or one assigned only to the authenticated user. See [run helpers](DESIGN.md#run-helpers) for `bin/devflow-run branch`, `bin/devflow-run check`, `bin/devflow-run restore`, and `bin/devflow-gh`.
 
-Ship confirms that the issue is open and the run owns the claim, then pushes the exact commit that passed all configured checks. If a resumed branch is missing, Devflow rechecks its original PR and issue before retrying. Work stays local when ownership is uncertain. An idle worktree can recover an interrupted merge when its Git state identifies the Devflow invocation. The run reports where it saved the index and resolution edits. Resumed PRs keep their stack until Devflow verifies the parent landings. A stacked PR waits for a human when any issue it carries or closes has high or unknown risk.
+Ship confirms that the issue is open and the run owns the claim, then pushes the exact commit that passed all configured checks. If a resumed branch is missing, Devflow rechecks its original PR and issue before retrying. Work stays local when ownership is uncertain. An idle worktree can recover an interrupted merge when its Git state identifies the Devflow invocation. The run reports where it saved the index and resolution edits. Scan and Review use the parent commit captured at Branch even if its ref is pruned. Ship uses the live PR target. Resumed PRs keep their stack until Devflow verifies the parent landings. A stacked PR waits for a human when any issue it carries or closes has high or unknown risk. A context-only PR such as a spec answer with `Refs #<n>` leaves the implementation issue eligible for Select.
 
 ## Configuration
 
 | Key | What it controls |
 | --- | --- |
-| `github`, `baseBranch`, `checks` | Required settings for the repository, target branch, and local checks. The test check can set `redRun` for the QA commit's red check. `{files}` expands to the shell-quoted QA test paths. A check's optional `lock` name makes lanes that share a local service (one database) run it one at a time. |
+| `github`, `baseBranch`, `checks` | Required settings for the repository, target branch, and local checks. The first check named with `test`, or the first configured check, can set `redRun`. The runner expands `{files}` to shell-quoted repository-relative QA paths in the detached QA checkout. A check’s optional `lock` name holds a renewable lease while it uses a shared service. |
 | `spec.autoReady`, `labels.epicApproved` | Ready eligible tasks on approved epics (`epic:approved`). Choose `off` (default), `low`, or `all`. |
 | `review.github`, `mergeGate.requiredChecks` | Enable GitHub review and name the checks that must pass. Include `devflow/review` when GitHub review is on. |
 | `nextTask.onQuestion`, `nextTask.trustDecisions` | Choose whether runs take safe recommendations and whether the gate can merge those PRs. |
 | `nextTask.reviewModel`, `nextTask.maxAgentCalls` | Choose review models (Sonnet for low risk, Opus for high or unknown risk by default) and cap calls per issue. |
 | `autopilot.maxLanes`, `autopilot.maxAgentCallsPerTick`, `autopilot.stallHours` | Limit `/devflow:autopilot`: lanes (falls back to `dispatch.maxLanes`, then 3), agent calls per tick (default 20) and hours without activity before work counts as stalled (default 12). |
 | `branchPattern` | Name new work branches. |
-| `verify.devServer` | Start the app for verification. Acceptance uses PR evidence when no dev server is configured. |
+| `worktree.setup` | Run setup after checkout and integration in isolated lanes and unattended Sync. |
+| `verify.devServer` | Start the app for verification under a renewable lock by default. Acceptance uses PR evidence when no dev server is configured. |
 | `release.tagPrefix`, `changelog.fragmentsDir` | Set the tag prefix (default `v`) and optionally store one changelog fragment per issue. |
 
 See the full [config schema](skills/init/templates/devflow.schema.json) and [starter config](skills/init/templates/devflow.json).

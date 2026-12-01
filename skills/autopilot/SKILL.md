@@ -21,7 +21,7 @@ For an existing loop, use `ScheduleWakeup` (1200–1800 seconds) on every tick e
 
 Outside a loop, start `/loop /devflow:autopilot #<epic>` now with the actual number and return. Let the loop run the first tick.
 
-Inside the loop, before reading the plan, run `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" lock acquire --name autopilot-<epic> --wait 0` with the actual epic number. If `acquired` is false, end this tick without changes. Release the lock on every exit that owns it, including after an error, with `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" lock release --name autopilot-<epic>`. Schedule the next tick after releasing the lock. Confirmed withdrawal of approval and successful Finish stop the loop without another wake-up.
+Inside the loop, before reading the plan, run `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" lock acquire --name autopilot-<epic> --wait 0` with the actual epic number. If `acquired` is false, end this tick without changes. Save the returned owner token. The runner renews the lease throughout the tick. Release it on every exit that owns it, including after an error, with `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" lock release --name autopilot-<epic> --token <token>` using that token. Schedule the next tick after releasing the lock. Confirmed withdrawal of approval and successful Finish stop the loop without another wake-up.
 
 ## 1. Load or create the plan
 

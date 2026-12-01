@@ -116,6 +116,7 @@ const SELECT_SCHEMA = {
             description: `Head branch of the issue's own open ${labels.devflow} PR (the one holding "Closes #<n>"); omit when there is none`,
           },
           resumePrNumber: { type: 'integer', description: 'Number of the open PR with resumeBranch' },
+          retryBranch: { type: 'string' },
           parents: {
             type: 'array',
             description: 'Every open dependency this issue is stacked on (empty when all dependencies are closed)',
@@ -181,6 +182,7 @@ const BRANCH_SCHEMA = {
     branch: { type: 'string' },
     action: { type: 'string', enum: ['created', 'resumed'] },
     head: { type: 'string' },
+    parentSha: { type: 'string' },
     baselineSha: { type: 'string', description: 'Validated parent-only integration baseline, when available' },
     error: { type: 'string' },
     missingRef: { type: 'string' },
@@ -385,6 +387,7 @@ const INTEGRATE_SCHEMA = {
     ok: { type: 'boolean' },
     integrationSha: { type: 'string', description: 'git rev-parse HEAD after all parent branches are merged' },
     baselineSha: BRANCH_SCHEMA.properties.baselineSha,
+    setupFailed: { type: 'boolean' },
     merged: { type: 'array', items: { type: 'string' }, description: 'The remote/branch names merged, in order' },
     questions: questionsSchema('Questions that stop the integration; tag Dev'),
     problem: { type: 'string', description: `Report starting with exactly "${MCP_DOWN}" when GitHub cannot be reached` },
@@ -563,7 +566,7 @@ function parentsOf(issue) {
 
 function parentRefFor(issue) {
   const parents = parentsOf(issue)
-  if (parents.length === 1) return `${remote}/${parents[0].branch}`
+  if (parents.length === 1) return issue.parentSha || `${remote}/${parents[0].branch}`
   if (parents.length > 1 && integration[issue.number]) return integration[issue.number]
   return baseRef
 }
@@ -980,7 +983,7 @@ function countAcceptance(body) {
 
 function selectPrompt() {
   const explicit = explicitIssues.length
-    ? `Explicit issues requested by the user: ${explicitIssues.map((n) => '#' + n).join(', ')}. Use exactly these (still skip, with a reason, any that is closed, or that has an open PR referencing it except as allowed by the open-PR rule below). Do not apply the label filter to them.${chain ? ` These issues are a lane to run in exactly this order: return them in the order given and do not reorder them. Lane order is handled by the engine, so an earlier issue of the same list is NOT a parent by itself: add it to parents (inRun true, as below) only when this issue has a real \"Depends on\" line for it. Do not skip an issue only because an earlier issue of the same list is still open without a PR.` : ''}`
+    ? `Explicit issues requested by the user: ${explicitIssues.map((n) => '#' + n).join(', ')}. Use exactly these (still skip closed issues and those with implementing PRs except as allowed by the open-PR rule below). Do not apply the label filter to them.${chain ? ` These issues are a lane to run in exactly this order: return them in the order given and do not reorder them. Lane order is handled by the engine, so an earlier issue of the same list is NOT a parent by itself: add it to parents (inRun true, as below) only when this issue has a real \"Depends on\" line for it. Do not skip an issue only because an earlier issue of the same list is still open without a PR.` : ''}`
     : `No explicit issues. Select open issues labelled "${labels.ready}" that are NOT labelled "${labels.inProgress}", "${labels.blocked}" or "${labels.triage}".`
   return `You are selecting GitHub issues for ${gh.owner}/${gh.repo}. ${MCP_NOTE}
 
@@ -990,7 +993,8 @@ ${cfgJson}
 ${explicit}
 
 Rules:
-- Skip an issue that already has an open pull request referencing it (search open PRs for "#<number>", check "Closes"/"Fixes" lines and branch names). Exception: do not skip the issue when its only open PR has the label "${labels.devflow}" and a "Closes #<number>" line for it, and the issue is not labelled "${labels.review}"; return its head branch as "resumeBranch" and its number as "resumePrNumber". Verify its head repository as for a parent PR. Any other open PR referencing the issue still skips it. An issue labelled "${labels.review}" is skipped even when its only open PR is its own ${labels.devflow} PR.
+- Consider only open implementing PRs. Search by issue and head branch. Verify a closing reference to this repository's issue or an implementation head for that issue using the configured branch pattern or issue-scoped commits. Ignore context-only mentions including "Refs #<n>" from answer PRs. If the only open PR implementing the issue has "${labels.devflow}" and a "Closes #<number>" line, verify its head repository as for a parent PR and return resumeBranch and resumePrNumber. An issue with "${labels.review}" is skipped even if it has a resumable PR. Any other open PR that implements the issue holds it.
+- Without a resumable PR, read the authenticated user's latest retry checkpoint (first line "<!-- devflow-retry count=<n> -->"). If n > 0 and its second line is "Branch: <name>", return that name as retryBranch. The runner verifies it.
 - Read "Depends on #<n>" lines. On resume, inspect the PR base branch and its "Stacked on" line. Include the verified open PR for its non-project base in parents even without a Depends on line. Do not re-integrate recorded parents unless they are open dependencies.
 - Every dependency that is still open becomes one entry in "parents". It must be one of:
   - it has a same-repository open PR (find open PRs closing the dependency, then read each PR's head.repo.full_name): return issue, prNumber, branch, headRepo and inRun=false. A matching branch on ${remote} does not verify a PR's head repository. If it has only fork or unverified heads, skip the child, name the dependency and reconsider once it lands.
@@ -1073,6 +1077,7 @@ function branchLookup(issue, computed = branchNameFor(issue, branchPattern)) {
     parents: parent ? parent.branch : base,
     prefix: issue.resumeBranch ? '' : `${branchTypeFor(issue)}/${issue.number}-`,
     requireExisting: !!issue.resumeBranch,
+    ...(!issue.resumeBranch && issue.retryBranch ? { retryBranch: issue.retryBranch } : {}),
   }
 }
 
@@ -1085,6 +1090,8 @@ function branchPrompt(issue, computed) {
   const options = ['--issue', issue.number, '--name', pinned?.branch || lookup.branch, '--remote', remote]
   if (lookup.requireExisting || pinned?.exists) options.push('--require-existing')
   else options.push('--prefix', prefix)
+  const retryBranch = pinned ? pinned.retryBranch : lookup.retryBranch
+  if (!issue.resumeBranch && retryBranch) options.push('--retry-branch', retryBranch)
   const command = (ref, branch) => runCommand('branch', options.concat(['--from', ref, '--parents', branch]))
   return `Run exactly: \`${command(lookup.from, lookup.parents)}\`
 Return its JSON and do nothing else.${issue.resumeBranch ? ' This resumes the existing PR branch.' : pinned ? ' Use the exact selected branch.' : `
@@ -1157,12 +1164,16 @@ If a previous question left a Devflow merge in progress, finish resolving that m
 1. \`git fetch ${remote}\`${parents.length ? ' (at least each parent branch above)' : ''}.
 2. For each parent in the order above (none: skip this step${hasBase && parents.length === 1 ? '; the only parent was merged in the base merge above, so skip this step' : ''}) run \`${runCommand('merge', ['--issue', issue.number, '--ref', remote + '/<branch>'])}\` with the actual parent ref. If a parent branch no longer exists on ${remote}, read its PR with pull_request_read: skip it only if its landing is verified in ${baseRef} for ${repository}. Otherwise return ok=false with the problem. Keep the default merge commit message. Never rebase, never force, never rewrite commits.
 3. If a merge conflicts, resolve it using the linked issues and the spec so that the behaviour of BOTH parents survives; stage files by name and complete the merge with the default message. Do not change anything that is not needed to resolve the conflict.
-4. After all merges, run every configured check via \`${runCommand('check', []).trimEnd()}\` and fix only what the integration itself broke:
+${isolated && cfg.worktree?.setup?.length ? `After all merges, ${setupCommand()} On failure return ok=false, setupFailed=true and the failing command in problem.\n` : ''}4. After all merges, run every configured check via \`${runCommand('check', []).trimEnd()}\` and fix only what the integration itself broke:
 ${checks}
 ${saveBaseline ? `5. Before child work starts, run \`${runCommand('baseline', ['--save', '--branch', branch])}\` and include the resulting baselineSha. If saving fails, return ok=false with the problem.
 ` : ''}Return integrationSha = the output of \`git rev-parse HEAD\` after all merges, and merged = the ${remote}/<branch> names merged, in order (an empty list when only the base was merged).
 If you cannot resolve a conflict or the checks cannot be made to pass without a decision, leave the merge in place for Park and return ok=false with the conflicting files and the question in problem (and in "questions"). Do not push and do not touch GitHub labels.
 ${COMMIT_STRUCTURE_NOTE}${qEnd(issue)}`
+}
+
+function setupCommand() {
+  return `Run exactly: \`${runCommand('worktree', ['setup'])}\`.`
 }
 
 // The path an issue takes: 'short' for risk:low without risk:high, needs-e2e or an http/e2e Test cases row.
@@ -1319,7 +1330,7 @@ function commitPrompt(issue, branch, qa, dev, guide) {
     qaFiles,
     devFiles: dev.filesChanged || [],
     separate: !!(guide && guide.separate),
-    testCommand: testCheck.redRun?.replace(/\{files\}/g, () => qaFiles.map(shellWord).join(' ')) ?? testCheck.run,
+    testCommand: testCheck.redRun ?? testCheck.run,
     setup: cfg.worktree?.setup || [],
   }
   if (testCheck.lock) payload.testLock = testCheck.lock
@@ -1415,14 +1426,14 @@ Implementation summary: ${impl.summary}
 Read \`git rev-parse HEAD\` before starting and again when finished. Return the unchanged commit in head. ${head ? `Verify only the checked commit ${head}. ` : ''}If the commit is unavailable or changes, return ran=false with the reason.
 
 Allowed modes: ${modes}.
-${dev ? `Dev server: run \`${dev.run}\` in the background, then poll ${dev.url} until it answers (give up after ${dev.readyTimeoutSec || 60} seconds).` : 'No dev server is configured: set ran=false and explain in notes.'}
+${dev ? `Dev server: poll ${dev.url} until it answers (give up after ${dev.readyTimeoutSec || 60} seconds).` : 'No dev server is configured: set ran=false and explain in notes.'}
 
 Steps:
-${verifyCfg.lock !== false ? `0. Take the shared devflow-verify.lock before starting the dev server. Run \`${runCommand('lock', ['acquire', '--name', 'verify'])}\`. If it reports acquired=false, return ran=false with notes "verify lock busy". If it reports ok=false, return ran=false with the error.
-` : ''}1. Start the dev server in the background and wait until the URL answers.
+${verifyCfg.lock !== false ? `0. Run \`${runCommand('lock', ['acquire', '--name', 'verify'])}\`. Save its token. If acquired=false, return ran=false with notes "verify lock busy". If ok=false, return ran=false with the error.
+` : ''}1. Start the dev server in the background with ${verifyCfg.lock !== false ? `\`${runCommand('lock', ['serve', '--name', 'verify', '--token'])} <token>\` using the returned token` : `\`${dev?.run || ''}\``} and wait until the URL answers.
 2. Walk EVERY acceptance criterion of the issue, and every "Test cases" row with level "http" or "e2e" if the issue has that table. mode "http": call the API with curl and compare status and body to the criterion. mode "browser": use ${browser} to navigate, act as the user, and read the page (accessibility tree or text) to check the visible result; take screenshots only for your own check. Use whichever allowed mode fits each criterion and report the mode(s) used.
 3. Record each step as action / expected / actual / pass.
-4. ALWAYS stop the dev server you started, also when a step fails, and make sure no process is left listening on its port.${verifyCfg.lock !== false ? ` If you acquired the lock, ALWAYS run \`${runCommand('lock', ['release', '--name', 'verify'])}\`, also when something failed.` : ''}
+4. ALWAYS stop the server, even on failure.${verifyCfg.lock !== false ? ` Run \`${runCommand('lock', ['stop', '--name', 'verify', '--token'])} <token>\`, then \`${runCommand('lock', ['release', '--name', 'verify', '--token'])} <token>\` with the same token.` : ''} Check that nothing is left listening on the port.
 5. Do not edit or commit any file, and do not push.
 If you cannot run verification at all (server never started, tool unavailable), return ran=false with the reason in notes; a failure of the code under test is ran=true with pass=false steps.`
 }
@@ -1542,7 +1553,7 @@ function shipPrompt(issue, branch, state, risk, trace) {
   const pathValue = tr.path === 'short' ? 'short (Plan and Verify skipped)' : 'full'
   const runMarker = `<!-- devflow-run ${JSON.stringify({ path: tr.path === 'short' ? 'short' : 'full', reviewRounds: tr.reviewRounds, claimedAt: tr.claimedAt, agentCalls: tr.agentCalls })} -->`
   const parents = parentsOf(issue)
-  const prBase = risk.prBase && risk.prBase !== base ? risk.prBase : prBaseFor(issue)
+  const prBase = risk.prNumber && risk.prBase ? risk.prBase : prBaseFor(issue)
   const stacked = parents.length > 0 || prBase !== base
   const canUnstack = parents.length === 1 && (!risk.prNumber || risk.prBase === parents[0].branch || risk.prBase === base)
   const stackLine =
@@ -1637,7 +1648,7 @@ If rendering exits 1, return ok=false with its error. Use the returned title and
 5. Stay on the branch. ${isolated ? 'This checkout is a dedicated worktree.' : 'The engine handles checkout restoration.'}
 5b. Read the PR once more with pull_request_read (get, then get_status or get_check_runs): return mergeState = "conflict" when it has merge conflicts (mergeable false or mergeable_state dirty), "behind" when mergeable_state is behind, "clean" otherwise and "unknown" when GitHub has not computed it yet; return checksFailing = true only when a check run or status of the head has already failed (pending or missing is not failing). Read-only; do not wait.
 6. Release this run's claim on issue #${issue.number}. Edit each comment containing "<!-- devflow-claim id=${claimId} -->" with update_issue_comment. Replace its whole body with exactly two lines: \`<!-- devflow-claim-released id=${claimId} -->\` and \`Claim released by devflow (${claimId}).\`
-After successful Ship, if a comment on the issue starts with "<!-- devflow-retry count=", edit its body to exactly \`<!-- devflow-retry count=0 -->\`.
+After successful Ship, reset your latest issue comment starting with "<!-- devflow-retry count=" to exactly \`<!-- devflow-retry count=0 -->\`.
 Return the PR number and URL. If any step fails, return ok=false with the problem.`
 }
 
@@ -1645,7 +1656,7 @@ function cleanupPrompt(issue, branch, stage, reason, questions, assignedByRun, r
   const qs = questions || []
   const retry = retryCount !== undefined
   const questionsStep = retry
-    ? `3. Find the issue comment whose first line starts with "<!-- devflow-retry count=". Edit it in place, or create it if absent. Set the first line to exactly \`<!-- devflow-retry count=${retryCount} -->\`. Below it record stage "${stage}" and the reason above.`
+    ? `3. Find your issue comment starting with "<!-- devflow-retry count=". Edit it or create it. First line: \`<!-- devflow-retry count=${retryCount} -->\`.${branch ? ` Second line: \`Branch: ${branch}\`.` : ''} Below it record stage "${stage}" and the reason above.`
     : qs.length
     ? `3. Post the questions as one comment on issue #${issue.number}; if a comment starting with \`<!-- devflow-questions -->\` already exists, edit it instead. The body is exactly:
 <!-- devflow-questions -->
@@ -2079,7 +2090,7 @@ async function runIssue(issue) {
   let pathKind = ''
   let reviewRounds = 0
   let claimedAt = null
-  const done = (r) => Object.assign(r, pathKind ? { path: pathKind } : {}, reviewRounds > 0 ? { reviewRounds } : {}, { notes })
+  const done = (r) => Object.assign(r, pathKind ? { path: pathKind } : {}, reviewRounds > 0 ? { reviewRounds } : {}, issue.preserveWorktree ? { preserveWorktree: true } : {}, { notes })
 
   async function verifyClaimRelease(stage, budgetExceeded = false) {
     const target = `GitHub issue #${issue.number} in ${gh.owner}/${gh.repo}`
@@ -2142,7 +2153,8 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
     return done({ issue: issue.number, status: 'blocked', reason: budgetExceeded ? reason : `${stage}: ${reason.split('\n')[0]}`, questionCount: Array.isArray(questions) ? questions.length : 0 })
   }
 
-  async function retreat(stage, reason) {
+  async function retreat(stage, reason, preserveWorktree = false) {
+    if (preserveWorktree) issue.preserveWorktree = true
     if (mcpDown(reason)) return block(stage, reason) // block: mcp-down
     const count = Number(claim?.retryCount)
     if (count >= 2) return block(stage, 'retries-exhausted: ' + reason, undefined, false, reason) // block: retries-exhausted
@@ -2316,6 +2328,7 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
       notes.push(`parent PR #${parentsOf(issue)[0].prNumber} was already merged before this issue started; branched from ${base}, not stacked`)
       issue.parents = []
     }
+    issue.parentSha = isCommitSha(made.parentSha) ? made.parentSha : ''
     if (made.action && made.matchedByName) {
       const note = `resumed existing branch ${branch} (name differs from ${computed})`
       notes.push(note)
@@ -2346,6 +2359,7 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
       )
       const integ = integAsked.result
       if (integAsked.blocked) return stageFailure('Integrate', integAsked.blocked)
+      if (integ?.setupFailed) return retreat('Setup', integ.problem || 'Worktree setup failed', true)
       if (down(integ) || integ?.ok !== true || !integ.integrationSha) {
         return retreat('Integrate', (integ && integ.problem) || 'The integrate agent failed or did not report an integration commit.')
       }
@@ -2353,6 +2367,9 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
       if (saveBaseline && isCommitSha(integ.baselineSha) && integ.baselineSha === integ.integrationSha) integration[issue.number] = integ.baselineSha
       state.integrationTip = integ.integrationSha
       log(`#${issue.number}: merged ${(integ.merged || []).join(', ') || baseRef} at ${integ.integrationSha.slice(0, 7)}.`)
+    } else if (isolated && cfg.worktree?.setup?.length) {
+      const prep = await callAgent(setupCommand() + ' Return its JSON.', { label: `setup #${issue.number}`, phase: 'Implement', schema: RESTORE_SCHEMA, model: 'haiku' })
+      if (!prep?.ok) return retreat('Setup', prep?.error || 'Worktree setup failed', true)
     }
 
     const srcAll = sourceFor(issue)
@@ -2887,7 +2904,8 @@ for (const issue of queue) {
   }
   if (isolated && args.isolatedBranches) {
     const pinned = args.isolatedBranches[issue.number]
-    if (!pinned || (issue.resumeBranch && issue.resumeBranch !== pinned.branch)) {
+    if (!pinned || (issue.resumeBranch && issue.resumeBranch !== pinned.branch) ||
+        (!issue.resumeBranch && pinned.retryBranch && issue.retryBranch !== pinned.retryBranch)) {
       report.push({ issue: issue.number, status: 'skipped', reason: 'Setup: resume branch changed since worktree lookup, retry selection' })
       continue
     }
