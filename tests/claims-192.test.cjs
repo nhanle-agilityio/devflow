@@ -67,10 +67,11 @@ test('C4 planTick reports an in-progress issue with no working lane as orphaned'
   assert.deepEqual(tick([recent], { activeIssues: [], unknownLanes: false, orphanMinutes: 5 }).orphaned, [10]);
 });
 
-test('C4b an orphaned issue frees its lane slot', () => {
+test('C4b the working session uses a slot and its orphaned issue leaves it available', () => {
   const kids = [child(10, ['agent:in-progress'], '2026-11-26T15:00:00Z'), child(20, ['agent:ready'], null)];
-  assert.deepEqual(tick(kids, { maxLanes: 1 }).dispatch, [], 'slot taken while counted as running');
-  assert.deepEqual(tick(kids, { maxLanes: 1, activeIssues: [], unknownLanes: false }).dispatch, [{ issues: [20] }]);
+  assert.deepEqual(tick(kids, { maxLanes: 1, activeIssues: [10], activeLaneIds: ['lane-10'] }).dispatch, [],
+    'slot taken while the session is working');
+  assert.deepEqual(tick(kids, { maxLanes: 1, activeIssues: [], activeLaneIds: [], unknownLanes: false }).dispatch, [{ issues: [20] }]);
 });
 
 // C5

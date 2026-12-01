@@ -10,6 +10,7 @@ const test = require('node:test');
 const { BASE, CFG, QA, run, helpers: workflowHelpers } = require('./engine-harness.cjs');
 const scanner = require('../bin/devflow-scan');
 const gate = require('../skills/init/templates/github/scripts/devflow-merge-gate.cjs');
+const autopilot = require('../bin/devflow-autopilot');
 
 const root = path.join(__dirname, '..');
 const enginePath = path.join(root, 'workflows', 'next-task-engine.js');
@@ -381,4 +382,172 @@ test('TC5 Sync reconciles an already-retargeted PR and preserves unresolved inte
   assert.match(retarget, /remove only `labels\.stacked`/i);
   assert.match(retarget, /integrated stack.*every recorded parent/i);
   assert.match(retarget, /preserve `labels\.stacked`.*open.*cannot be verified/i);
+});
+
+const tickTime = '2026-12-01T03:00:00Z';
+const laneChild = (number, fields = {}) => ({
+  number, state: 'open', labels: ['agent:ready'], body: '', hotspots: [], dependsOn: [],
+  lastActivity: tickTime, reopenedAt: null, ...fields,
+});
+const tick = (children, options = {}) => autopilot.planTick({ now: tickTime, children, ...options });
+const readSkill = (name) => fs.readFileSync(path.join(root, 'skills', name, 'SKILL.md'), 'utf8');
+
+test('TC6 Autopilot refreshes both membership sources, keeps history, and defers Finish for late or unreadable children', async () => {
+  const plan = {
+    epic: 10, children: [{ number: 11, dependsOn: [] }],
+    lanesStarted: [{ issues: [11], sessionId: 'lane-11' }],
+    requests: { 60: { issue: 11, outcome: 'applied' } },
+    progress: [{ item: '#11', detail: 'Shipped PR #21' }], lastTick: tickTime,
+  };
+  const closed = laneChild(11, { state: 'closed' });
+  assert.equal(tick([closed], { membershipComplete: false }).done, false, 'an incomplete listing cannot finish');
+
+  const mockGitHub = {
+    nativePages: [[closed], [laneChild(12, { dependsOn: [11] })]],
+    bodyLinkedPages: [[laneChild(13, { body: 'Epic: #10' })], [closed]],
+    async *list(pages) { yield* this[pages]; },
+  };
+  const collect = async (pages) => {
+    const issues = [];
+    for await (const page of mockGitHub.list(pages)) issues.push(...page);
+    return issues;
+  };
+  const discover = async (saved, complete = true) => {
+    const native = await collect('nativePages');
+    const bodyLinked = await collect('bodyLinkedPages');
+    const refreshed = autopilot.refreshMembership(saved, { native, bodyLinked, complete });
+    return autopilot.parsePlan(autopilot.renderPlan(refreshed));
+  };
+
+  const refreshed = await discover(plan);
+  assert.deepEqual(refreshed.children, [{ number: 11, dependsOn: [] }, { number: 12, dependsOn: [11] }, { number: 13, dependsOn: [] }]);
+  assert.deepEqual(refreshed, { ...plan, children: refreshed.children });
+  assert.deepEqual(await discover(refreshed, false), refreshed);
+  const finishedChildren = refreshed.children.map(({ number }) => laneChild(number, { state: 'closed' }));
+  assert.equal(tick(finishedChildren).done, true);
+
+  mockGitHub.bodyLinkedPages.push([laneChild(14, { body: 'Epic: #10' })]);
+  const beforeFinish = await discover(refreshed);
+  assert.equal(beforeFinish.children.at(-1).number, 14);
+  assert.equal(tick([...finishedChildren, laneChild(14)]).done, false);
+  assert.deepEqual(beforeFinish.requests, plan.requests);
+
+  const skill = readSkill('autopilot');
+  assert.match(skill, /paginate[\s\S]*?get_sub_issues[\s\S]*?exact `Epic: #<epic>` body line/i);
+  assert.match(skill.split('## 2. Tick')[0], /refreshMembership/);
+  assert.match(skill.split('## 4. Finish')[1], /repeat.*membership.*discovery[\s\S]*?incomplete[\s\S]*?keep the loop running/i);
+});
+
+test('TC7 Autopilot rearms transient preflight failures and wakes for completions before Monitor arms', () => {
+  const skill = readSkill('autopilot');
+  const preflight = skill.split('## 0. Preflight')[1].split('## 1.')[0];
+  const loop = skill.split('## 3. Loop')[1].split('## 4.')[0];
+  assert.match(preflight, /existing loop[\s\S]*?ScheduleWakeup[\s\S]*?MCP[\s\S]*?dirty checkout/i);
+  assert.match(preflight, /approval is missing[\s\S]*?stop the autopilot loop/i);
+  assert.match(loop, /every session launched or observed working during the tick/i);
+  assert.match(loop, /already finished[\s\S]*?release the lock[\s\S]*?immediate/i);
+  assert.match(loop, /arm a Monitor[\s\S]*?60.120 seconds[\s\S]*?ScheduleWakeup[\s\S]*?1200.1800/i);
+  assert.match(skill.split('## 4. Finish')[1], /stop the loop for this epic/i);
+});
+
+test('TC8 one three-issue session leaves two of three lane slots available', () => {
+  const children = [1, 2, 3, 4, 5, 6].map((number) => laneChild(number));
+  const options = { maxLanes: 3, activeIssues: [1, 2, 3], activeLaneIds: ['lane-a', 'lane-a'] };
+  const result = tick(children, options);
+  assert.deepEqual(result.running, [1, 2, 3]);
+  assert.deepEqual(result.dispatch, [{ issues: [4] }, { issues: [5] }]);
+  assert.deepEqual(tick(children, { ...options, activeLaneIds: ['lane-a', 'other-epic'] }).dispatch, [{ issues: [4] }]);
+});
+
+test('TC8 one lane launches four ready issues in dependency order', () => {
+  const children = [
+    laneChild(7, { dependsOn: [9] }), laneChild(9, { dependsOn: [12] }),
+    laneChild(12, { dependsOn: [10] }), laneChild(10),
+  ];
+  assert.deepEqual(tick(children, { maxLanes: 1 }).dispatch, [{ issues: [10, 12, 9, 7] }]);
+});
+
+test('TC8 descendants stay waiting when an unmet parent cannot run earlier in their lane', () => {
+  const children = [
+    laneChild(1), laneChild(2, { dependsOn: [1] }), laneChild(3, { dependsOn: [1] }),
+    laneChild(4, { dependsOn: [2] }), laneChild(5, { dependsOn: [6, 8] }),
+    laneChild(6, { labels: ['agent:blocked'] }), laneChild(7, { dependsOn: [8] }),
+  ];
+  const result = tick(children, { maxLanes: 3 });
+  assert.deepEqual(result.dispatch, [{ issues: [1] }]);
+  assert.deepEqual(result.stacked, [{ issue: 2, on: [1] }, { issue: 3, on: [1] }, { issue: 4, on: [2] }]);
+  assert.deepEqual(result.waiting, [
+    { issue: 5, reason: 'waits for #6 (blocked)' }, { issue: 6, reason: 'agent:blocked' },
+    { issue: 7, reason: 'waits for #8 (unknown)' },
+  ]);
+});
+
+const requestId = '81';
+const queuedRequest = { issue: 11, source: 'https://example.test/issues/11#issuecomment-81', text: 'Preserve the original units.' };
+const requestPlan = () => ({ epic: 10, children: [{ number: 11, dependsOn: [] }], requests: { [requestId]: queuedRequest } });
+const working = laneChild(11, { labels: ['agent:in-progress'] });
+const shipped = laneChild(11, {
+  labels: ['agent:review'], pr: { number: 21, state: 'open', merged: false, aheadBy: 2, base: targetBase },
+});
+const landed = laneChild(11, {
+  state: 'closed', pr: { number: 21, state: 'closed', merged: true, mergedAt: tickTime, base: targetBase },
+});
+const requestTick = (issue, plan) => tick([issue], { requests: plan.requests, baseBranch: targetBase });
+
+test('TC9 a request queued during a working lane goes to Sync for the shipped PR', () => {
+  const saved = autopilot.parsePlan(autopilot.renderPlan(requestPlan()));
+  assert.deepEqual(requestTick(working, saved).requestActions ?? [], []);
+  const review = requestTick(shipped, saved);
+  assert.deepEqual(review.requestActions, [{ commentId: requestId, issue: 11, action: 'sync', pr: 21 }]);
+  assert.deepEqual(review.dispatch, []);
+
+  const skill = readSkill('autopilot');
+  assert.match(skill, /plan\.requests[\s\S]*?comment ID[\s\S]*?checkpoint[\s\S]*?skills\/sync\/SKILL\.md/i);
+  const sync = readSkill('sync');
+  assert.match(sync, /Autopilot requests[\s\S]*?head-write check[\s\S]*?checks[\s\S]*?push/i);
+  assert.match(sync, /Autopilot requests[\s\S]*?merged[\s\S]*?return.*Autopilot/i);
+});
+
+test('TC9 a merge-race request defers Finish, reuses its follow-up, and appears in the final report', async () => {
+  const saved = requestPlan();
+  const pending = requestTick(landed, saved);
+  assert.equal(pending.done, false, 'an unapplied request survives issue closure');
+  assert.deepEqual(pending.requestActions, [{ commentId: requestId, issue: 11, action: 'followUp', pr: 21 }]);
+  const marker = '<!-- devflow-autopilot-request comment=81 -->';
+  const issueUrl = 'https://example.test/issues/42';
+  const mockGitHub = {
+    created: [],
+    async *listIssues() {
+      yield [{ body: marker, html_url: 'https://example.test/issues/41', user: { login: 'someone-else' } }];
+      yield this.created;
+    },
+    async createIssue(body) {
+      this.created.push({ body, html_url: issueUrl, user: { login: 'autopilot-user' } });
+      return { kind: 'followUp', url: issueUrl };
+    },
+  };
+  const reconcile = async () => {
+    const issues = [];
+    for await (const page of mockGitHub.listIssues()) issues.push(...page);
+    return autopilot.findRequestFollowUp(issues, requestId, 'autopilot-user') ??
+      mockGitHub.createIssue(`${marker}\nFrom #11, PR #21 and ${queuedRequest.source}`);
+  };
+  await reconcile(); // GitHub accepted the create, but the plan checkpoint was lost.
+  assert.equal(requestTick(landed, saved).done, false, 'the planner leaves a failed checkpoint eligible for reconciliation');
+  const outcome = await reconcile();
+  assert.deepEqual(outcome, { kind: 'followUp', url: issueUrl });
+  assert.equal(mockGitHub.created.length, 1);
+  assert.match(mockGitHub.created[0].body, /#11, PR #21 and .*issuecomment-81/);
+  const checkpoint = autopilot.parsePlan(autopilot.renderPlan({
+    ...saved, requests: { [requestId]: { ...queuedRequest, outcome } },
+  }));
+  const retried = requestTick(landed, checkpoint);
+  assert.deepEqual(retried.requestActions, []);
+  assert.equal(retried.done, true);
+  assert.deepEqual(checkpoint.requests[requestId].outcome, outcome);
+
+  const skill = readSkill('autopilot');
+  assert.match(skill, /devflow-autopilot-request[\s\S]*?reuse[\s\S]*?before creating/i);
+  const finish = skill.split('## 4. Finish')[1];
+  assert.match(finish, /comment window[\s\S]*?queued requests[\s\S]*?final report[\s\S]*?follow-up/i);
 });
