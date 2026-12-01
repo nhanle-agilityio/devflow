@@ -210,5 +210,6 @@ test('M4.3 preserves a legacy Verify lock whose owner cannot be determined', (t)
   const result = r.lock('acquire', '--wait', '0');
   assertSuccess(result);
   assert.equal(result.acquired, false);
-  assert.equal(fs.statSync(r.lockDir).mtimeMs, recent.getTime());
+  // ext4 can report the set time with a sub-millisecond offset, so compare whole milliseconds.
+  assert.equal(Math.round(fs.statSync(r.lockDir).mtimeMs), recent.getTime());
 });
