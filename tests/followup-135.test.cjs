@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { scanWeakenedChecks, parseDiff, checkConfigGlobs } = require('../bin/devflow-scan');
 
 const root = path.join(__dirname, '..');
 const SRC = fs.readFileSync(path.join(root, 'workflows', 'next-task-engine.js'), 'utf8').replace(/^export /m, '');
@@ -19,10 +20,6 @@ const config = {
   specDir: 'docs/specs',
   nextTask: { maxReviewRounds: 0, onQuestion: 'block' },
 };
-
-async function helpers() {
-  return engine({ exports: true }, null, () => {}, () => {}, null);
-}
 
 async function run({ diff = '', plannedFile = 'src/x.js', ghCli = false, review }) {
   const calls = [];
@@ -56,10 +53,8 @@ async function run({ diff = '', plannedFile = 'src/x.js', ghCli = false, review 
         };
       case 'check':
         return checkReply();
-      case 'scan': {
-        const { scanWeakenedChecks, checkConfigGlobs } = await helpers();
+      case 'scan':
         return { scanned: true, hits: scanWeakenedChecks(diff, checkConfigGlobs(config.checks)) };
-      }
       case 'review':
         return review ? review(agentType) : { verdict: 'pass', findings: [], issueRead: true };
       case 'ship':
@@ -81,14 +76,13 @@ function diffOf(file, hunk) {
   return `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n${hunk}\n`;
 }
 
-test('T1.1 a deleted 200-line test or fixture file yields one hit, not one per line', async () => {
+test('T1.1 a deleted 200-line test or fixture file yields one hit, not one per line', () => {
   const files = ['tests/a.test.cjs', 'fixtures/a.txt'];
   const removed = Array.from({ length: 200 }, (_, i) => `-assert.equal(actual[${i}], ${i});`);
   const diff = files.map((file) => [
     `diff --git a/${file} b/${file}`, 'deleted file mode 100644',
     `--- a/${file}`, '+++ /dev/null', '@@ -1,200 +0,0 @@', ...removed, '',
   ].join('\n')).join('');
-  const { scanWeakenedChecks, parseDiff, checkConfigGlobs } = await helpers();
   assert.deepEqual(parseDiff(diff).map(({ file, deleted, removed }) => [file, deleted, removed.length]),
     files.map((file) => [file, true, 200]));
   const hits = scanWeakenedChecks(diff, checkConfigGlobs(config.checks));
@@ -109,9 +103,8 @@ test('T1.2 review does not warn about an existing test line changed in a planned
   assert.equal(result.status, 'pr', result.reason);
 });
 
-test('T1.3 eslint-disable in a source string literal produces no hit', async () => {
+test('T1.3 eslint-disable in a source string literal produces no hit', () => {
   const diff = diffOf('src/x.js', "@@ -0,0 +1 @@\n+const s = 'eslint-disable'");
-  const { scanWeakenedChecks, checkConfigGlobs } = await helpers();
   const hits = scanWeakenedChecks(diff, checkConfigGlobs(config.checks));
   assert.deepEqual(hits, [], `Expected no scan hits, got ${hits.map(({ file, line, kind }) => `${file}:${line} ${kind}`).join(', ')}`);
 });

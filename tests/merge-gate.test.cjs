@@ -585,7 +585,7 @@ test('other status contexts are not restricted to the bot', async () => {
 });
 
 test('globToRegExp matches the engine implementation', async () => {
-  const { helpers } = require('../bin/devflow-scan');
+  const { helpers } = require('./engine-harness.cjs');
   const engine = await helpers();
   const globs = [
     '.github/**', '.claude/**', '**/pyproject.toml', 'src/**/*.js', 'src/*.js', '*.md', 'a?c', 'docs/**/',
