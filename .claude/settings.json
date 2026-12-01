@@ -1,6 +1,10 @@
 {
   "permissions": {
     "allow": [
+      "Bash(claude --bg --name devflow-lane-*)",
+      "Bash(claude --version)",
+      "Bash(claude agents --json:*)",
+      "Bash(gh issue view:*)",
       "Bash(git add:*)",
       "Bash(git branch:*)",
       "Bash(git commit:*)",
@@ -20,15 +24,16 @@
       "Bash(git switch:*)",
       "Bash(git symbolic-ref:*)",
       "Bash(git worktree:*)",
+      "Bash(node \"/Users/nhanle/.claude/plugins/cache/nhanle-devflow/devflow/3.7.0/bin/devflow-autopilot\":*)",
+      "Bash(node \"/Users/nhanle/.claude/plugins/cache/nhanle-devflow/devflow/3.7.0/bin/devflow-digest\":*)",
+      "Bash(node \"/Users/nhanle/.claude/plugins/cache/nhanle-devflow/devflow/3.7.0/bin/devflow-gh\":*)",
+      "Bash(node \"/Users/nhanle/.claude/plugins/cache/nhanle-devflow/devflow/3.7.0/bin/devflow-lanes\":*)",
+      "Bash(node \"/Users/nhanle/.claude/plugins/cache/nhanle-devflow/devflow/3.7.0/bin/devflow-review\":*)",
+      "Bash(node \"/Users/nhanle/.claude/plugins/cache/nhanle-devflow/devflow/3.7.0/bin/devflow-run\":*)",
+      "Bash(node \"/Users/nhanle/.claude/plugins/cache/nhanle-devflow/devflow/3.7.0/bin/devflow-scan\":*)",
       "Bash(node --test:*)",
       "Bash(python3 -m unittest:*)",
-      "mcp__claude_ai_github__*",
-      "Bash(claude --bg --name devflow-lane-:*)",
-      "Bash(gh issue view:*)",
-      "Bash(node \"/Users/nhanle/.claude/plugins/cache/nhanle-devflow/devflow/3.2.0/bin/devflow-autopilot\":*)",
-      "Bash(node \"/Users/nhanle/.claude/plugins/cache/nhanle-devflow/devflow/3.2.0/bin/devflow-digest\":*)",
-      "Bash(node \"/Users/nhanle/.claude/plugins/cache/nhanle-devflow/devflow/3.2.0/bin/devflow-lanes\":*)",
-      "Bash(node \"/Users/nhanle/.claude/plugins/cache/nhanle-devflow/devflow/3.2.0/bin/devflow-run\":*)"
+      "mcp__claude_ai_github__*"
     ]
   }
 }

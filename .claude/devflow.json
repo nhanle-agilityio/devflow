@@ -1,6 +1,6 @@
 {
   "$schema": "./devflow.schema.json",
-  "devflowVersion": "3.2.0",
+  "devflowVersion": "3.7.0",
   "github": {
     "owner": "nhanle-agilityio",
     "repo": "devflow"
