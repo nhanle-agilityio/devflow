@@ -176,10 +176,13 @@ function linkedIssues(body) {
 }
 
 // A check is green when its latest check run succeeded or its latest commit status is success.
-async function checksGreen({ github, context }, sha, names) {
+// Read with `reader` (the workflow's GITHUB_TOKEN, granted checks: read and statuses: read): a fine-grained
+// PAT cannot always be given Checks access. Falls back to `github` for callers that pass no reader.
+async function checksGreen({ github, reader, context }, sha, names) {
   const { owner, repo } = context.repo;
-  const runs = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, per_page: 100 });
-  const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+  const client = reader || github;
+  const runs = await client.paginate(client.rest.checks.listForRef, { owner, repo, ref: sha, per_page: 100 });
+  const statuses = await client.paginate(client.rest.repos.listCommitStatusesForRef, {
     owner, repo, ref: sha, per_page: 100,
   });
   let reason = null;
@@ -469,7 +472,37 @@ async function retargetStackedPulls({ github, context, core }, headRef, targetBa
   return retargeted;
 }
 
+// GitHub closes linked issues only for merges into the default branch. For a merge into a baseBranch that is
+// not the default branch, close them here, before auto-ready reads their states.
+async function closeMergedIssues({ github, context, core }, config, pr, dryRun) {
+  const closed = [];
+  const defaultBranch = context.payload?.repository?.default_branch;
+  const base = pr.base?.ref;
+  if (!defaultBranch || base !== config.baseBranch || base === defaultBranch) return closed;
+  const { owner, repo } = context.repo;
+  for (const number of linkedIssues(pr.body)) {
+    try {
+      const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number: number });
+      if (issue.pull_request || issue.state !== 'open') continue;
+      if (dryRun) {
+        core.info(`would close #${number}`);
+        closed.push(number);
+        continue;
+      }
+      await github.rest.issues.update({ owner, repo, issue_number: number, state: 'closed', state_reason: 'completed' });
+      closed.push(number);
+      await github.rest.issues.createComment({
+        owner, repo, issue_number: number, body: `Closed: PR #${pr.number} merged into ${base}.`,
+      });
+    } catch (e) {
+      core.warning(`#${number}: could not close after the merge into ${base}: ${e.message}`);
+    }
+  }
+  return closed;
+}
+
 async function postMergePass(ctx, config, pr, dryRun) {
+  const closed = await closeMergedIssues(ctx, config, pr, dryRun);
   const readied = await autoReadyAfterMerge(ctx, config, pr, dryRun, true);
   const retargeted = issueLabels(pr).has(config.labels.devflow) && !isProtectedRef(pr.head.ref, config.baseBranch)
     ? await retargetStackedPulls(ctx, pr.head.ref, pr.base.ref, { label: config.labels.devflow, dryRun })
@@ -478,6 +511,7 @@ async function postMergePass(ctx, config, pr, dryRun) {
   const summary = ctx.core.summary.addHeading('Devflow merge gate (post-merge)', 2);
   summary.addRaw(`Merged PR #${pr.number}\n\n`, true);
   summary.addList([
+    `${dryRun ? 'Would close' : 'Closed issues'}: ${list(closed)}`,
     `${dryRun ? 'Would ready' : 'Readied issues'}: ${list(readied)}`,
     `${dryRun ? 'Would retarget' : 'Retargeted PRs'}: ${list(retargeted)}`,
   ]);
@@ -638,8 +672,8 @@ async function writeSummary(core, rows, dryRun) {
   await s.write();
 }
 
-module.exports = async function gate({ github, context, core, config }) {
-  const ctx = { github, context, core };
+module.exports = async function gate({ github, context, core, config, reader }) {
+  const ctx = { github, context, core, reader };
   try {
     const postMerge = context.eventName === 'pull_request' && context.payload?.action === 'closed';
     const pr = context.payload?.pull_request;
