@@ -110,14 +110,16 @@ With the default question policy, `decide` takes the recommended option and reco
 
 ## Merge gate
 
-- This optional GitHub Action merges at most one eligible `risk:low` PR per run. Start with `mergeGate.enabled` and `mergeGate.dryRun` both true, then review the summary before turning dry run off.
+- This optional GitHub Action merges at most one eligible PR labelled `devflow` and `risk:low` per run. Start with `mergeGate.enabled` and `mergeGate.dryRun` both true, then review the summary before turning dry run off. Dry-run summaries list the PRs the gate would retarget.
 - Install the workflow on the default branch, enable merge commits, and match workflow triggers to the required checks. The repository-scoped fine-grained PAT `DEVFLOW_GATE_TOKEN` requires Contents read/write, Pull requests read/write, and Issues read/write, even with `spec.autoReady` off. Actions write stays disabled. The workflow's `GITHUB_TOKEN` reads check runs and commit statuses. Review and mention workflows use `CLAUDE_CODE_OAUTH_TOKEN`. [Gate details](DESIGN.md#risk-and-the-merge-gate)
 - CI and status events wake the gate, and a scheduled pass checks the full queue every 15 minutes. Run `/devflow:init --upgrade` to install the schedule and update the reusable pin or copied gate.
-- The gate requires a mergeable PR on the configured base, green required checks on the current head, and clear review threads. Linked issues must be free of active claims and their dependencies must be closed. Every integrated parent must have merged into the configured base. A required `devflow/review` pass must match the PR number, head commit and current target base. An empty effective check list stops merges.
+- The gate requires a mergeable PR on the configured base, green required checks on the current head, and clear review threads. Linked issues must be free of active claims. The gate and auto-ready read standalone `Depends on #<n>` lines outside HTML comments and require those references to be closed issues. Every integrated parent must have merged into the configured base. A required `devflow/review` pass must match the PR number, head commit and current target base. An empty effective check list stops merges.
 - Behind PRs queue for an update (`deferred: waits for its turn`). A retargeted child with a merged parent refreshes its diff before the gate judges its risk. Open conflicts get a temporary PR hold and a `/devflow:sync` note. The gate can release its hold once GitHub reports the PR is mergeable. The gate holds `decisions:review` for a human unless `nextTask.trustDecisions` is true.
 - The gate records `devflow-gate-merged` when GitHub confirms the merge. It warns about cleanup failures and keeps branches that stacked children still use.
 
 The close pass runs after same-repository merges by humans or the gate. For a non-default configured base it closes linked issues before readying eligible dependents. If the gate workflow is absent from that base, a scheduled run handles the missed issue closures and readies eligible dependents. The close pass clears `labels.inProgress`, `labels.review`, and `labels.blocked` from closed linked issues and retargets stacked devflow PRs when the merged PR has the devflow label and an unprotected head branch.
+
+After a retarget, the gate removes `labels.stacked` from the child once it verifies the parent landed in the configured base. Sync also checks PRs that already target that base. An integrated stack keeps the label until every recorded parent’s landing is verified.
 
 ## Safety
 

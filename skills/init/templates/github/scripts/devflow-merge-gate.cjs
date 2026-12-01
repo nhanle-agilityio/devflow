@@ -444,6 +444,8 @@ function hasOpenQuestions(body) {
   return questions !== '' && !/^None$/i.test(questions);
 }
 
+const stripHtmlComments = (body) => (body || '').replace(/<!--[\s\S]*?-->/g, '');
+
 async function autoReadyAfterMerge(ctx, config, pr, dryRun, projectedClosed = [], postMerge = false) {
   const readied = [];
   const mode = config.spec?.autoReady;
@@ -511,15 +513,13 @@ async function autoReadyAfterMerge(ctx, config, pr, dryRun, projectedClosed = []
         const names = issueLabels(issue);
         if (issue.state !== 'open' || issue.pull_request || excluded.some((label) => names.has(label))) continue;
         if (mode === 'low' && !names.has(labels.riskLow)) continue;
-        const body = (issue.body || '').replace(/<!--[\s\S]*?-->/g, '');
+        const body = stripHtmlComments(issue.body);
         if (/^Ready:[ \t]*manual[ \t]*\r?$/im.test(body) || hasOpenQuestions(body)) continue;
-        const dependencies = [...new Set([...body.matchAll(/\bDepends on #(\d+)\b/gi)].map((m) => Number(m[1])))];
         let waiting = false;
-        for (const dep of dependencies) {
-          // In a dry run, project the closure of issues this PR would close.
-          if (projected.has(dep)) continue;
+        for (const dep of dependencyNumbers(issue.body)) {
           const dependency = await read(dep);
-          if (dependency.pull_request || dependency.state !== 'closed') {
+          const willClose = projected.has(dep);
+          if (dependency.pull_request || !willClose && dependency.state !== 'closed') {
             waiting = true;
             break;
           }
@@ -552,9 +552,38 @@ async function autoReadyAfterMerge(ctx, config, pr, dryRun, projectedClosed = []
   return readied;
 }
 
-async function retargetStackedPulls({ github, context, core }, headRef, targetBase, { label, dryRun } = {}) {
+async function reconcileStackLabel(ctx, config, child, parent) {
+  const { github, context, core } = ctx;
+  const name = config.labels.stacked;
+  if (!issueLabels(child).has(name) || parent.base.ref !== config.baseBranch) return;
+  try {
+    const fresh = await readPull(ctx, child.number);
+    if (fresh?.state !== 'open' || fresh.base?.ref !== config.baseBranch || !issueLabels(fresh).has(name)) return;
+    const body = stripHtmlComments(fresh.body);
+    const { numbers, integrated } = stackParents(body);
+    // The old base identifies the direct parent when no stack record was written.
+    if (/^Stacked on /m.test(body) && !numbers.includes(parent.number)) return;
+    if (numbers.some((number) => !number) || (integrated && numbers.length < 2)) return;
+    const landed = await readLandedParent(ctx, config, parent.number);
+    if (!landed || !sameRepository(landed) || landed.head.ref !== parent.head.ref) return;
+    for (const number of numbers) {
+      if (number !== parent.number && !await readLandedParent(ctx, config, number)) return;
+    }
+    await github.rest.issues.removeLabel({ ...context.repo, issue_number: child.number, name });
+  } catch (error) {
+    if (error.status !== 404) core.warning(`#${child.number}: could not remove label ${name}: ${error.message}`);
+  }
+}
+
+async function retargetStackedPulls(ctx, config, parent, { label, dryRun } = {}) {
+  const { github, context, core } = ctx;
   const { owner, repo } = context.repo;
   const retargeted = [];
+  if (!sameRepository(parent) || isProtectedRef(parent.head.ref, config.baseBranch)) {
+    return { retargeted, complete: false };
+  }
+  const headRef = parent.head.ref;
+  const targetBase = parent.base.ref;
   let complete = true;
   let children;
   try {
@@ -578,6 +607,7 @@ async function retargetStackedPulls({ github, context, core }, headRef, targetBa
         core.warning(`#${child.number}: could not retarget to ${targetBase}: ${error.message}`);
         continue;
       }
+      await reconcileStackLabel(ctx, config, child, parent);
     }
     retargeted.push(child.number);
   }
@@ -652,8 +682,8 @@ async function postMergePass(ctx, config, listed, dryRun) {
   const result = await finishMergedIssues(ctx, config, listed, dryRun);
   if (!result) return;
   const { pr, closed, readied } = result;
-  const { retargeted } = issueLabels(pr).has(config.labels.devflow) && !isProtectedRef(pr.head.ref, config.baseBranch)
-    ? await retargetStackedPulls(ctx, pr.head.ref, pr.base.ref, { label: config.labels.devflow, dryRun })
+  const { retargeted } = issueLabels(pr).has(config.labels.devflow)
+    ? await retargetStackedPulls(ctx, config, pr, { label: config.labels.devflow, dryRun })
     : { retargeted: [] };
   const list = (numbers) => numbers.map((number) => `#${number}`).join(', ') || 'none';
   const summary = ctx.core.summary.addHeading('Devflow merge gate (post-merge)', 2);
@@ -776,10 +806,8 @@ async function cleanupAfterMerge(ctx, config, pr) {
   }
   if (sameRepository(pr)) {
     // The closed event owns issue closure and auto-ready. Move children before deleting the head.
-    if (!isProtectedRef(pr.head.ref, config.baseBranch)) {
-      const { complete } = await retargetStackedPulls(ctx, pr.head.ref, config.baseBranch);
-      if (complete) await deleteMergedBranch(ctx, pr);
-    }
+    const { complete } = await retargetStackedPulls(ctx, config, pr);
+    if (complete) await deleteMergedBranch(ctx, pr);
   } else {
     await autoReadyAfterMerge(ctx, config, pr, false);
     await cleanupClosedLinkedIssues(ctx, config, pr);
@@ -801,10 +829,10 @@ async function cleanupClosedLinkedIssues(ctx, config, pr) {
 // Ship emits a single stack line. An integrated stack includes implicit lane parents as well
 // as parents from Depends on. Parse the whole parent list before the generated suffix.
 function stackParents(body) {
-  const line = /^Stacked on (.+?); (it retargets to .+ when that PR merges\.|merged into this branch at [a-f0-9]*\.)/m
+  const line = /^Stacked on (.+?); (it retargets to .+ when that PR merges\.|merged into this branch at [a-f0-9]*\.|integrated into this branch\b)/m
     .exec(body || '');
   if (!line) return { numbers: [], integrated: false };
-  const integrated = line[2].startsWith('merged into');
+  const integrated = !line[2].startsWith('it retargets');
   const parents = line[1].split(/, | and /);
   const numbers = parents.map((parent) => Number(/^#(\d+) \(\S+\)$/.exec(parent)?.[1]));
   return { numbers, integrated };
@@ -812,7 +840,7 @@ function stackParents(body) {
 
 const orderedNumbers = (numbers) => [...new Set(numbers)].sort((a, b) => a - b);
 const dependencyNumbers = (body) => orderedNumbers(
-  [...(body || '').matchAll(/\bDepends on #(\d+)\b/gi)].map((match) => Number(match[1])),
+  [...stripHtmlComments(body).matchAll(/^[ \t]*Depends on #(\d+)[ \t]*\r?$/gim)].map((match) => Number(match[1])),
 );
 
 function readPull({ github, context }, number) {
@@ -1019,8 +1047,10 @@ async function evaluate(ctx, config, listed, state) {
   const mergeReason = 'all checks green, no unresolved threads';
   if (dryRun) {
     await autoReadyAfterMerge(ctx, config, final.pr, true, linkedIssues(final.pr.body));
+    const { retargeted } = await retargetStackedPulls(ctx, config, final.pr, { dryRun });
+    const reason = retargeted.length ? `${mergeReason}. Would retarget PRs ${retargeted.map((number) => `#${number}`).join(', ')}` : mergeReason;
     state.merged = true;
-    return { action: 'would merge', reason: mergeReason };
+    return { action: 'would merge', reason };
   }
 
   await mergePull(ctx, config, final.pr);

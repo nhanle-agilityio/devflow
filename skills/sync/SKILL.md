@@ -36,7 +36,11 @@ Repeat steps 1 to 5 for each PR, one at a time, parents before children. Always 
 
 ## 1. Retarget
 
-If the PR is stacked (its base is not `baseBranch`) and the PR for its base branch is merged, or the base branch no longer exists on the remote: change the PR's base to `baseBranch` with the MCP `update_pull_request` tool. Remove `labels.stacked` from the PR. Continue with the new base.
+If the PR targets another branch and the PR for that branch is merged or the branch no longer exists on the configured remote, change the PR's base to `baseBranch` with the MCP `update_pull_request` tool. Continue with the new base.
+
+Reconcile the stack label even if the PR already targets `baseBranch` because GitHub or a previous run moved it. Read the current PR with `pull_request_read` method `get` and proceed when it is open, targets `baseBranch`, and has `labels.stacked`. Find the direct parent in the generated `Stacked on #<pr> (<branch>)` line. If Sync just retargeted a PR without a stack record, use the PR for its former base. For an integrated stack, read every recorded parent, including implicit lane parents.
+
+Verify each parent with `pull_request_read` method `get`. Require a non-null `merged_at` and a target of `baseBranch` in the configured repository. For a direct stack, confirm the parent's head matches the recorded branch or the former base. Once the landing is verified for every parent, remove only `labels.stacked` from the child. Preserve `labels.stacked` if any parent is still open or its landing cannot be verified, including when the stack record is incomplete or unreadable.
 
 ## 1b. Reconcile gate conflict holds
 
@@ -99,7 +103,7 @@ A sync round is a run of steps 3 or 4 that changed or answered something. Count 
 - Before step 3 and step 4: if the count has reached `nextTask.maxReviewRounds` (default 2), skip conflict and thread fixes and tell the user. Read the review evidence to determine whether a retry is eligible when the PR has no conflicts.
 - After a round: post one comment on the PR that starts with `<!-- devflow-sync -->` and then a one-line summary (for example "Round 2: merged main (2 conflicts resolved), fixed 3 threads, answered 1.").
 
-Retargeting, conflict hold reconciliation, behind-branch updates and review retry commits do not count as rounds. A review retry is eligible even when the normal round limit is reached, provided the trusted review threads have no actionable findings.
+Retargeting, stack label and conflict hold reconciliation, behind-branch updates and review retry commits do not count as rounds. A review retry is eligible even when the normal round limit is reached, provided the trusted review threads have no actionable findings.
 
 ## 6. Restore and summarise
 
