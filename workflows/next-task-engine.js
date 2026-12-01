@@ -231,6 +231,12 @@ const SHIP_READ_SCHEMA = {
     prState: { enum: ['open', 'merged', 'closed'] },
     prNumber: { type: 'integer' },
     prLabels: { type: 'array', items: { type: 'string' } },
+    prBase: { type: 'string' },
+    carriedRisk: {
+      type: 'object',
+      properties: { risk: { enum: ['low', 'high', 'unknown'] }, source: { type: 'string' } },
+      required: ['risk'],
+    },
     additionalCloses: {
       type: 'array',
       items: { type: 'object', properties: { number: { type: 'integer' }, labels: CLAIM_SCHEMA.properties.labels }, required: ['number', 'labels'] },
@@ -1221,7 +1227,7 @@ ${explicit}
 
 Rules:
 - Skip an issue that already has an open pull request referencing it (search open PRs for "#<number>", check "Closes"/"Fixes" lines and branch names). Exception: do not skip the issue when its only open PR has the label "${labels.devflow}" and a "Closes #<number>" line for it, and the issue is not labelled "${labels.review}"; return its head branch as "resumeBranch" and its number as "resumePrNumber". Verify its head repository as for a parent PR. Any other open PR referencing the issue still skips it. An issue labelled "${labels.review}" is skipped even when its only open PR is its own ${labels.devflow} PR.
-- The issue body may contain lines "Depends on #<n>". If every such issue is closed, the issue is eligible as normal: parents = [].
+- Read "Depends on #<n>" lines. On resume, inspect the PR base branch and its "Stacked on" line. Include the verified open PR for its non-project base in parents even without a Depends on line. Do not re-integrate recorded parents unless they are open dependencies.
 - Every dependency that is still open becomes one entry in "parents". It must be one of:
   - it has a same-repository open PR (find open PRs closing the dependency, then read each PR's head.repo.full_name): return issue, prNumber, branch, headRepo and inRun=false. A matching branch on ${remote} does not verify a PR's head repository. If it has only fork or unverified heads, skip the child, name the dependency and reconsider once it lands.
     For each qualifying PR, return risk=low only if it and every issue it closes or carries are confirmed low by their labels. Use "${labels.riskHigh}" over "${labels.riskLow}". Follow its PR base branch and "Stacked on" ancestry through still-carried parents, including lane parents and their closing issues. Use high or unknown with riskSource naming the issue or PR when any source is high or cannot be verified.
@@ -1321,7 +1327,7 @@ Return its JSON and do nothing else.${issue.resumeBranch ? ' This resumes the ex
 The CLI searches local branches (the same refs as git branch --list) and remote-tracking branches. A unique alternate that starts with "${prefix}" and has a commit using scope \`(#${issue.number})\` resumes without asking a question. The engine maps the result to matchedByName. A branch with another type prefix (${prefix.startsWith('fix/') ? 'feat' : 'fix'}/${issue.number}-) does not match. The hyphen after the issue number excludes ${prefix.split('/')[0]}/${issue.number}3- and ${prefix.split('/')[0]}/${issue.number}foo.`}
 The engine maps an aborted conflict to baseConflict=true. For the rest of the workflow, a commit-structure question is a suggestion; never ask it here.${parent ? `
 If the JSON identifies ${remote}/${parent.branch} as missing (its branch no longer exists on ${remote}), read PR #${parent.prNumber} with pull_request_read. ${MCP_NOTE}
-Only if merged_at is non-null, run exactly: \`${command(baseRef, base)}\` and return its JSON with parentMerged=true. Otherwise return the original failure.` : ''}
+Only if merged_at is non-null and its landing is verified in ${baseRef} for ${repository}, run exactly: \`${command(baseRef, base)}\` and return its JSON with parentMerged=true. Otherwise return the original failure.` : ''}
 If the GitHub lookup requires a question, use these response fields.
 ${QUESTION_NOTE}`
 }
@@ -1382,7 +1388,7 @@ ${issueBlock(issue)}
 ${parents.length ? `Parent branches, in order:\n${list}\n\n` : ''}${baseConflict && baseConflict.length ? `Base merge: this branch was resumed from an earlier run, and merging ${mergeRef} into it conflicts in: ${JSON.stringify(baseConflict)}. Run \`${runCommand('merge', ['--issue', issue.number, '--ref', mergeRef])}\` first and resolve the conflict here, like a parent conflict: use the issue, its acceptance criteria and Decisions so that the behaviour of the branch and of the base both survive, stage files by name and complete the merge with the default message. A conflict in a file matching risk.highPaths (${JSON.stringify((cfg.risk && cfg.risk.highPaths) || [])}) is still resolved here (a high-risk file does not stop the run; the PR is escalated to risk:high afterwards). If resolving the conflict requires a decision about behaviour the issue does not cover, and there is no recorded answer, leave the merge in place and return ok=false with the conflicting files and the question in problem and in "questions". That question is a product decision: set productDecision=true (and changesCriterion=true when it changes an acceptance criterion). If the run supplies an answer, use it to resolve the conflict.\n\n` : ''}Steps:
 If a previous question left a Devflow merge in progress, finish resolving that merge before starting any other merge.
 1. \`git fetch ${remote}\`${parents.length ? ' (at least each parent branch above)' : ''}.
-2. For each parent in the order above (none: skip this step${hasBase && parents.length === 1 ? '; the only parent was merged in the base merge above, so skip this step' : ''}) run \`${runCommand('merge', ['--issue', issue.number, '--ref', remote + '/<branch>'])}\` with the actual parent ref. If a parent branch no longer exists on ${remote}, read its PR with pull_request_read: merged means its changes are already in ${base}, so skip it (leave it out of merged); closed without merging means return ok=false with the problem. Keep the default merge commit message. Never rebase, never force, never rewrite commits.
+2. For each parent in the order above (none: skip this step${hasBase && parents.length === 1 ? '; the only parent was merged in the base merge above, so skip this step' : ''}) run \`${runCommand('merge', ['--issue', issue.number, '--ref', remote + '/<branch>'])}\` with the actual parent ref. If a parent branch no longer exists on ${remote}, read its PR with pull_request_read: skip it only if its landing is verified in ${baseRef} for ${repository}. Otherwise return ok=false with the problem. Keep the default merge commit message. Never rebase, never force, never rewrite commits.
 3. If a merge conflicts, resolve it using the linked issues and the spec so that the behaviour of BOTH parents survives; stage files by name and complete the merge with the default message. Do not change anything that is not needed to resolve the conflict.
 4. After all merges, run every configured check via \`${runCommand('check', []).trimEnd()}\` and fix only what the integration itself broke:
 ${checks}
@@ -1734,12 +1740,14 @@ Manual checks (rows checked by hand): ${JSON.stringify(state.manualChecks)}. A "
 Questions (rare): if the issue and the spec leave a question open that you cannot judge, return it in "questions"; a finding is not a question.`
 }
 
-function shipReadPrompt(issue, branch) {
+function shipReadPrompt(issue, branch, stage) {
   const epic = epicFor(issue)
+  const stack = parentsOf(issue).map((p) => 'PR #' + p.prNumber).join(', ')
   return `Re-read issue #${issue.number} in ${repository} and all pages of its comments. ${MCP_NOTE}
 Report issueOpen and issueLabels. For each comment whose first line is exactly "<!-- devflow-claim id=<id> -->", return claimId, commentId, createdAt and author in claims. Return lastBlockedAt from the latest "<!-- devflow-blocked -->" comment, or null when none exists. If the issue, claims or PR read is incomplete, report the problem.
-${issue.resumePrNumber ? `Read the original PR #${issue.resumePrNumber} by number and report prState (merged takes precedence over closed) and prLabels when open. Only confirm open with head ${branch} in ${repository}.` : `Find any open PR for head ${branch} in ${repository}. If there is one, return its prNumber and prLabels. A fork is not a match.`}
-${epic ? `Read epic #${epic} and its sub-issues (issue_read, get and get_sub_issues). Count the issue being shipped as open. If it is the last open sub-issue and the epic has a "Resolves:" line, return additionalCloses with the number and labels of each listed issue that is still open in ${repository}. Omit already-closed issues. For each missing or cross-repository number add a closureNotes entry naming it. If the read is incomplete, report closureProblem naming the source and omit unconfirmed closures. When there are no closures, including when another sub-issue is still open or there is no "Resolves:" line, return additionalCloses=[].` : ''}
+${issue.resumePrNumber ? `Read the original PR #${issue.resumePrNumber} by number and report prState (merged takes precedence over closed) and prLabels and prBase when open. Only confirm open with head ${branch} in ${repository}.` : `Find any open PR for head ${branch} in ${repository}. If there is one, return its prNumber, prLabels and prBase. A fork is not a match.`}
+${stage === 'Ship' ? `Freshly read each selected parent (${stack || 'none'}). For a reused PR, find its carried parents from the base branch and "Stacked on" lines. Follow carried ancestry recursively. Refresh each parent PR's labels and those of every issue it closes or carries. Exclude a recorded parent only after verifying it landed in ${base} in ${repository} and its landing commit is in HEAD. For stacked or reused PRs, return carriedRisk={risk, source}. Use low only for confirmed low risk or no parents. Unverified ancestry is unknown. Name any high or unknown source.` : ''}
+${stage === 'Ship' && epic ? `Read epic #${epic} and its sub-issues (issue_read, get and get_sub_issues). Count the issue being shipped as open. If it is the last open sub-issue and the epic has a "Resolves:" line, return additionalCloses with the number and labels of each listed issue that is still open in ${repository}. Omit already-closed issues. For each missing or cross-repository number add a closureNotes entry naming it. If the read is incomplete, report closureProblem naming the source and omit unconfirmed closures. When there are no closures, including when another sub-issue is still open or there is no "Resolves:" line, return additionalCloses=[].` : ''}
 Make no changes.`
 }
 
@@ -1756,7 +1764,10 @@ function shipRisk(issue, risk, read) {
   const unknownClosures = epic && (read.closureProblem || !Array.isArray(read.additionalCloses))
     ? [read.closureProblem || `could not confirm additional closures from epic #${epic}`]
     : []
-  const carriedReasons = [...new Set([...inherited, ...otherRisk, ...prRisk, ...unknownClosures])]
+  const stackRisk = (prNumber || parentsOf(issue).length) && (read.carriedRisk?.risk !== 'low' || (prNumber && !read.prBase))
+    ? [read.carriedRisk?.source || (prNumber ? 'unconfirmed stack on PR #' + prNumber : 'unconfirmed risk on ' + parentList(issue))]
+    : []
+  const carriedReasons = [...new Set([...inherited, ...otherRisk, ...prRisk, ...unknownClosures, ...stackRisk])]
   return {
     ...risk,
     level: carriedReasons.length && risk.level === 'low' ? 'high' : risk.level,
@@ -1764,6 +1775,7 @@ function shipRisk(issue, risk, read) {
     closes: [issue.number, ...new Set(closes.map((item) => item.number))],
     closureNotes: epic ? read.closureNotes || [] : [],
     prNumber,
+    prBase: read.prBase,
   }
 }
 
@@ -1780,14 +1792,15 @@ function shipPrompt(issue, branch, state, risk, trace) {
         : 'not needed'
   const pathValue = tr.path === 'short' ? 'short (Plan and Verify skipped)' : 'full'
   const runMarker = `<!-- devflow-run ${JSON.stringify({ path: tr.path === 'short' ? 'short' : 'full', reviewRounds: tr.reviewRounds, claimedAt: tr.claimedAt, agentCalls: tr.agentCalls })} -->`
-  const prBase = prBaseFor(issue)
   const parents = parentsOf(issue)
-  const stacked = parents.length > 0
+  const prBase = risk.prBase && risk.prBase !== base ? risk.prBase : prBaseFor(issue)
+  const stacked = parents.length > 0 || prBase !== base
+  const canUnstack = parents.length === 1 && (!risk.prNumber || risk.prBase === parents[0].branch || risk.prBase === base)
   const stackLine =
     parents.length === 1
       ? `Stacked on #${parents[0].prNumber} (${parents[0].branch}); it retargets to ${base} when that PR merges.`
       : parents.length > 1
-        ? `Stacked on ${parentList(issue)}; integrated into this branch. The merge gate waits until every dependency is closed.`
+        ? `Stacked on ${parentList(issue)}; merged into this branch at ${state.integrationTip}. The merge gate waits for all parent PRs.`
         : ''
   const prRisk = risk.level === 'low' ? labels.riskLow : labels.riskHigh
   const riskLine = `Risk: ${risk.level === 'low' ? 'low' : 'high'}${risk.level === 'unknown' ? ` (the issue has no risk label confirmed at Ship, #${issue.number})` : ''}${risk.escalation ? ' - escalated from the issue label: ' + risk.escalation : risk.reason ? ' - ' + risk.reason : ''}${risk.carriedReasons.length ? ' - ' + risk.carriedReasons.join(', ') : ''}`
@@ -1858,11 +1871,11 @@ PR rendering inputs to check before publishing:
 - The ## Review footer includes the run marker ${runMarker} and closing references.
 
 Steps:
-0. The intended base is ${prBase}.${parents.length === 1 ? ` If reusing a PR, retarget to ${base} if step 1b finds the parent merged. Keep existing labels except "${labels.stacked}" in step 1b and the risk label change in step 3.` : ''} ${risk.prNumber ? `Reuse open PR #${risk.prNumber} for head ${branch} in ${repository}. Confirm it is still open before pushing. If it closed or merged, return ok=false with stopped naming that PR. Never open a new PR to replace it. Return reused=true, retarget to the intended base when it differs, update the title and body in step 2 and continue with the issue labels.` : `Confirm there is still no open PR for head ${branch} in ${repository}. If one appeared after the ownership read, return ok=false with stopped before pushing.`} If a reused PR acquired "${labels.riskHigh}" since the ownership read and the computed risk is low, return ok=false with stopped before pushing so it can be re-read.
-1. Run \`${runCommand('push', ['--branch', branch, '--remote', remote].concat(state.checkedHead ? ['--head', state.checkedHead] : []))}\`. If it exits 1, return ok=false with its error. If it reports that the checked commit is no longer HEAD, put that error in stopped and do nothing further.${parents.length === 1 ? `
-1b. Read PR #${parents[0].prNumber} with pull_request_read; it may have been merged (and its branch deleted) while this issue was built. Merged (\`merged_at\` is not null in that result): its changes are in ${base}, so in steps 0, 2 and 3 use base ${base} (on a reused PR retarget to it, remove the stack line and the "${labels.stacked}" label), set stackLine to an empty string in the payload and do not add the "${labels.stacked}" label, and return unstacked=true. Closed without merging: stop and return ok=false with the problem.` : ''}
-1d. When reusing a PR, read its current body with pull_request_read (get) before rendering. If the read fails, return ok=false without replacing the body. If it has a generated integrated stack line (the one with "merged into this branch at"), keep every recorded parent in that line, even if the payload below has no stack line. Include any newly integrated parents in the same line, once each. Read each parent PR individually. Only drop the integrated stack line once every recorded parent has a merged_at value, targeted the configured base ${base} in ${gh.owner}/${gh.repo}, and its landing commit is in the child branch. Keep the record when a parent closed unmerged, landed elsewhere, or cannot be verified. Apply this rule to every render for this PR.
-2. Render the PR title and body. Use the following command with only the payload changes from steps 1b and 1d, when applicable.
+0. The intended base is ${prBase}.${canUnstack ? ` If reusing a PR, retarget to ${base} if step 1b finds the parent merged. Keep existing labels except "${labels.stacked}" in step 1b and the risk label change in step 3.` : ''} ${risk.prNumber ? `Reuse open PR #${risk.prNumber} for head ${branch} in ${repository}. Before pushing, confirm it is still open for this head${risk.prBase ? ' and base ' + risk.prBase : ''}. If it closed, merged or moved, return ok=false with stopped. Never open a new PR. Return reused=true, ${risk.prBase ? 'retarget to the intended base when it differs' : 'leave the PR base unchanged'}, update the title and body in step 2 and continue with the issue labels.` : `Before pushing confirm no PR opened for ${branch} in ${repository}. If one did, return ok=false with stopped.`} If a reused PR acquired "${labels.riskHigh}" since the ownership read and the computed risk is low, return ok=false with stopped before pushing so it can be re-read.
+1. Run \`${runCommand('push', ['--branch', branch, '--remote', remote].concat(['--head', state.checkedHead]))}\`. If it exits 1, return ok=false with its error. If it reports that the checked commit is no longer HEAD, put that error in stopped and do nothing further.${canUnstack ? `
+1b. Read PR #${parents[0].prNumber} with pull_request_read. Merged (\`merged_at\` is not null), targeting ${base} in ${repository} and with a landing commit on ${baseRef}: in steps 0, 2 and 3 use base ${base} (on a reused PR retarget to it, remove the stack line and the "${labels.stacked}" label), set stackLine to an empty string in the payload and do not add the "${labels.stacked}" label, and return unstacked=true. Closed without a verified landing in ${base}: stop and return ok=false with the problem.` : ''}
+1d. When reusing a PR, read its current body with pull_request_read (get) before rendering. If the read fails, return ok=false without replacing the body. If it has a generated integrated stack line ("merged into this branch at" or "integrated into this branch"), keep every recorded parent. Use the first format, with the checked SHA if the old line has no SHA. Include any newly integrated parents in the same line, once each. Read each parent PR individually. Only drop the integrated stack line once every recorded parent has a merged_at value, targeted the configured base ${base} in ${gh.owner}/${gh.repo}, and its landing commit is in the child branch. Otherwise keep the record. Keep an existing direct stack line if its non-project base is unchanged and the payload has no stack line. Apply this to every render.
+2. Render the PR title and body. Use this command and the payload changes from steps 1b and 1d.
 \`\`\`sh
 ${renderCommand} <<'DEVFLOW_PR_JSON'
 ${JSON.stringify(payload, null, 2)}
@@ -1870,7 +1883,7 @@ DEVFLOW_PR_JSON
 \`\`\`
 If rendering exits 1, return ok=false with its error. Use the returned title and body unchanged with the GitHub MCP. Create a PR with head ${branch} and base ${prBase} in ${gh.owner}/${gh.repo}, or update the existing PR from step 0. Use the base determined in step 1b when applicable.
 2b. Out of scope: for each out-of-scope item that describes a real problem in the product (not a note about style or a remark), search open issues in ${gh.owner}/${gh.repo} for one that already covers it; if there is none, create an issue titled "[follow-up #${issue.number}] <short summary>" with labels "${labels.triage}" only (never "${labels.ready}": a human triages it) and a body ${args.bugTemplatePath ? `from the bug template at ${args.bugTemplatePath} (keep its headings, "unknown" or "None" where you have nothing)` : 'with the sections Context, Expected, Actual, Repro, Introduced by, Risk, Acceptance criteria, Scope, Test cases and Dependencies'}; Context says it was found while working on #${issue.number}. The body also has a line "Found in: #<PR number>" (the number of the PR opened in step 2, or of the reused PR; when no PR exists yet, the line is "Found in: ${branch}", the branch name) and, when the location of the problem is known, the \`file:line\` of it (for example src/a.js:10); with no known location write only the "Found in:" line. Then comment on the new issue: suggest a priority (one of ${priorityList.join(', ')}) and a risk (${labels.riskLow} or ${labels.riskHigh}, judged against risk.highWhen and risk.highPaths; unsure means high), each with a one-line reason, and say that a human sets the labels and "${labels.ready}". Do not set those labels yourself. For every such issue, replace its outOfScope entry in the payload with "<item>: #<number>". Keep remarks as they are. If any entries changed, run the same pr-body command with the updated payload and use its returned title and body unchanged to update the PR. Return the issues in followUps (existing=true for one that was already open).
-3. Label the new PR or update the reused PR (use issue_write with the PR number and read its labels first): ${prLabels.map((l) => '"' + l + '"').join(', ')}. Keep all existing labels except as specified here${parents.length === 1 ? ' and in step 1b' : ''}.${prRisk === labels.riskHigh ? `\n   Remove "${labels.riskLow}" from the PR if present. Never remove "${labels.riskHigh}".` : ''}
+3. Label the new PR or update the reused PR (use issue_write with the PR number and read its labels first): ${prLabels.map((l) => '"' + l + '"').join(', ')}. Keep all existing labels except as specified here${canUnstack ? ' and in step 1b' : ''}.${prRisk === labels.riskHigh ? `\n   Remove "${labels.riskLow}" from the PR if present. Never remove "${labels.riskHigh}".` : ''}
 4. On issue #${issue.number} add the label "${labels.review}" and remove "${labels.inProgress}" (keep other labels).${risk.escalation ? ` Also add "${labels.riskHigh}" to the issue and remove "${labels.riskLow}" (the change was escalated to high).` : ''}
 5. Stay on the branch. ${isolated ? 'This checkout is a dedicated worktree.' : 'The engine handles checkout restoration.'}
 5b. Read the PR once more with pull_request_read (get, then get_status or get_check_runs): return mergeState = "conflict" when it has merge conflicts (mergeable false or mergeable_state dirty), "behind" when mergeable_state is behind, "clean" otherwise and "unknown" when GitHub has not computed it yet; return checksFailing = true only when a check run or status of the head has already failed (pending or missing is not failing). Read-only; do not wait.
@@ -2091,24 +2104,21 @@ async function runChecks(issue, state, round, positions) {
   if (check.ok === false && ['EACCES', 'EPERM', 'ENOENT'].includes(diagnostic?.code) && diagnostic?.detail) {
     return { ok: false, requirement: true, reason: `missing-requirement: ${diagnostic.code}: ${diagnostic.detail}` }
   }
-  // Older workflow callers report passed without ok.
-  if (check.ok !== true && !(check.ok === undefined && typeof check.passed === 'boolean')) {
-    return { ok: false, reason: check.error || check.problem || 'The check command could not run.' }
-  }
-  if (Array.isArray(check.checks) && check.checks.length !== (positions || cfg.checks).length) {
-    return { ok: false, reason: 'The check command did not report every requested check.' }
-  }
-  // Older workflow callers can still return already-mapped failures.
-  const failures = Array.isArray(check.checks)
-    ? check.checks.flatMap((entry, index) => entry.timedOut || entry.exitCode !== 0 ? [{
-      check: entry.name,
-      output: entry.outputTail,
-      files: entry.files || state.qaFiles.filter((file) => String(entry.outputTail).includes(file)),
-      position: positions ? positions[index] : index + 1,
-    }] : [])
-    : check.failures
-  if (failures?.length) return { failures }
-  if (check.passed !== true) return { ok: false, reason: 'The check command returned no failure details.' }
+  if (check.ok !== true) return { ok: false, reason: check.error || check.problem || 'The check command could not run.' }
+  const requested = positions ? positions.map((n) => cfg.checks[n - 1]) : cfg.checks
+  if (!Array.isArray(check.checks) || check.checks.length !== requested.length || !requested.every((expected, index) => {
+    const entry = check.checks[index]
+    return entry?.name === normalizeOutput(expected.name) && entry.command === normalizeOutput(expected.run) &&
+      typeof entry.timedOut === 'boolean' && (Number.isInteger(entry.exitCode) || entry.exitCode === null)
+  })) return { ok: false, reason: 'The check command did not report every requested check in order.' }
+  const failures = check.checks.flatMap((entry, index) => entry.timedOut || entry.exitCode !== 0 ? [{
+    check: entry.name,
+    output: entry.outputTail,
+    files: entry.files || state.qaFiles.filter((file) => String(entry.outputTail).includes(file)),
+    position: positions ? positions[index] : index + 1,
+  }] : [])
+  if (failures.length) return { failures }
+  if (check.passed !== true || !isCommitSha(check.head)) return { ok: false, reason: 'Checks lack passing evidence for a valid commit SHA.' }
   noteProblem(issue, 'Check', check)
   return { ok: true, head: check.head }
 }
@@ -2133,10 +2143,7 @@ async function checkLoop(issue, branch, state) {
     if (round === nt.maxFixRounds) {
       return { ok: false, reason: `Checks still failing after ${nt.maxFixRounds} fix round(s):\n${details}`, runErrorOutput: details }
     }
-    const lastFailed = positions.findLast((position) => failures.some((failure) =>
-      failure.position === position || (failure.position === undefined && failure.check === cfg.checks[position - 1].name),
-    ))
-    if (!lastFailed) return { ok: false, reason: 'The check command did not identify a configured failing check.' }
+    const lastFailed = failures.at(-1).position
     retry = positions.slice(0, lastFailed)
     // A failure attributed to a QA file goes to the QA fix agent; one that also names other files goes to the dev fix agent too.
     const items = []
@@ -2419,18 +2426,47 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
     return done({ issue: issue.number, status: 'blocked', preserveWorktree: true, reason: `${stage}: ${note || 'Could not park work locally'}` })
   }
 
-  async function retreatShip(reason) {
+  async function confirmOwnership(stage) {
+    let ownership
+    try {
+      ownership = await callOnce(shipReadPrompt(issue, branch || issue.resumeBranch, stage), {
+        label: `claim check #${issue.number}`, phase: stage, model: 'haiku', schema: SHIP_READ_SCHEMA,
+      })
+    } catch (error) {
+      return { stop: await retreatLocally(stage, `ownership read failed: ${error.message || error}`) }
+    }
+    const skipped = (reason) => ({ stop: done({ issue: issue.number, status: 'skipped', reason }) })
+    if (ownership?.issueOpen === false) return skipped(`issue #${issue.number} closed before ${stage}`)
+    if (issue.resumePrNumber && ['merged', 'closed'].includes(ownership?.prState)) {
+      return skipped(`PR #${issue.resumePrNumber} ${ownership.prState} before ${stage}`)
+    }
+    if (ownership?.problem || ownership?.issueOpen !== true || !Array.isArray(ownership.claims) ||
+        ownership.claims.some((c) => !c?.claimId || !Number.isSafeInteger(c.commentId) || !claimStamp(c.createdAt)) ||
+        !(ownership.lastBlockedAt === null || claimStamp(ownership.lastBlockedAt)) ||
+        (issue.resumePrNumber && ownership.prState !== 'open') ||
+        ((issue.resumePrNumber || ownership.prNumber) && !Array.isArray(ownership.prLabels))) {
+      return { stop: await retreatLocally(stage, ownership?.problem || 'ownership read was inconclusive') }
+    }
+    const winner = pickClaimWinner(ownership.claims, ownership.lastBlockedAt)
+    if (!ownership.claims.some((claim) => claim.claimId === claimId) || !winner) {
+      return skipped('claim released while this run was waiting; another lane owns the issue')
+    }
+    if (winner.claimId !== claimId) return skipped(`claimed by ${winner.claimId} before ${stage}`)
+    return { ownership }
+  }
+
+  async function retreatLocally(stage, reason) {
     try {
       const parked = await normalizedAgent(
-        `Run only \`${runCommand('park', ['--issue', issue.number, '--stage', 'Ship'])}\` from the repository root. Preserve all commits locally. Return ok and report the worktree path and any stash or recovery path in note.`,
-        { label: `retreat #${issue.number}`, phase: 'Ship', schema: RELEASE_SCHEMA, model: 'haiku' },
+        `Run only \`${runCommand('park', ['--issue', issue.number, '--stage', stage])}\` from the repository root. Preserve all commits locally. Return ok and report the worktree path and any stash or recovery path in note.`,
+        { label: `retreat #${issue.number}`, phase: stage, schema: RELEASE_SCHEMA, model: 'haiku' },
       )
-      if (!parked?.ok) return parkingFailed('Ship', parked?.note)
+      if (!parked?.ok) return parkingFailed(stage, parked?.note)
       if (parked.note) notes.push(parked.note)
     } catch (error) {
-      return parkingFailed('Ship', error.message)
+      return parkingFailed(stage, error.message)
     }
-    return done({ issue: issue.number, status: 'skipped', reason: 'Ship: ' + reason })
+    return done({ issue: issue.number, status: 'skipped', reason: stage + ': ' + reason })
   }
 
   function stageFailure(stage, failure) {
@@ -2509,6 +2545,7 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
   }
   // The path is decided once, from the labels Claim read from GitHub.
   pathKind = pathFor(issue, cfg)
+  let branching = true
   try {
     // Branch
     const computed = branchNameFor(issue, branchPattern)
@@ -2529,13 +2566,17 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
         if (result?.ok === true && result.branch) branch = result.branch
       }), pick)
     }
-    if (madeAsked.blocked) return stageFailure('Branch', madeAsked.blocked)
-    if (down(made) || made?.ok !== true || !made.branch) {
+    if (madeAsked.blocked || down(made) || made?.ok !== true || !made.branch) {
+      if (issue.resumePrNumber) {
+        const { stop } = await confirmOwnership('Branch')
+        if (stop) return stop
+      }
+      if (madeAsked.blocked) return stageFailure('Branch', madeAsked.blocked)
       return retreat('Branch', (made && (made.problem || made.error)) || 'The branch agent failed or could not create the branch.')
     }
+    branching = false
     noteProblem(issue, 'Branch', made)
     branch = made.branch
-    // The parent PR merged (and its branch was deleted) before this issue started: its changes are in the base.
     if (made.parentMerged && parentsOf(issue).length === 1) {
       log(`#${issue.number}: parent PR #${parentsOf(issue)[0].prNumber} is already merged; starting from ${base}, not stacked.`)
       notes.push(`parent PR #${parentsOf(issue)[0].prNumber} was already merged before this issue started; branched from ${base}, not stacked`)
@@ -2576,6 +2617,7 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
       }
       noteProblem(issue, 'Integrate', integ)
       if (saveBaseline && isCommitSha(integ.baselineSha) && integ.baselineSha === integ.integrationSha) integration[issue.number] = integ.baselineSha
+      state.integrationTip = integ.integrationSha
       log(`#${issue.number}: merged ${(integ.merged || []).join(', ') || baseRef} at ${integ.integrationSha.slice(0, 7)}.`)
     }
 
@@ -2836,8 +2878,7 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
           return afterReview ? verifyUnavailable(why) : retreat('Verify', why)
         }
         if (!v.ran) return verifyUnavailable(String(v.notes || '').split('\n')[0] || 'no reason given')
-        if (!isCommitSha(v.head) || (head && v.head !== head)) return verifyUnavailable('the verify agent did not confirm the checked commit')
-        state.checkedHead = v.head
+        if (v.head !== head) return verifyUnavailable('the verify agent did not confirm the checked commit')
         state.verification = v
         state.verifyProblem = ''
         const bad = failedSteps(v)
@@ -2961,7 +3002,7 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
       if (!fix.ok) return stageFailure('Review', fix)
       const again = await checkLoop(issue, branch, state)
       if (!again.ok) return stageFailure('Check', again)
-      const changedHead = !again.head || again.head !== state.checkedHead
+      const changedHead = again.head !== state.checkedHead
       state.checkedHead = again.head
       if (changedHead || (!state.verification && !state.verifyProblem)) {
         const stop = await verifyCurrent(true)
@@ -3005,35 +3046,11 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
 
     // Ship
     phase('Ship')
-    // An empty Ship result can be retried once. Check ownership before each attempt.
     let ship
     let effectiveRisk
     for (let attempt = 0; attempt < 2 && ship == null; attempt++) {
-      let ownership
-      try {
-        ownership = await callOnce(shipReadPrompt(issue, branch), {
-          label: `claim check #${issue.number}`, phase: 'Ship', model: 'haiku', schema: SHIP_READ_SCHEMA,
-        })
-      } catch (error) {
-        return retreatShip(`ownership read failed: ${error.message || error}`)
-      }
-      const skipped = (reason) => done({ issue: issue.number, status: 'skipped', reason })
-      if (ownership?.issueOpen === false) return skipped(`issue #${issue.number} closed before Ship`)
-      if (issue.resumePrNumber && ['merged', 'closed'].includes(ownership?.prState)) {
-        return skipped(`PR #${issue.resumePrNumber} ${ownership.prState} before Ship`)
-      }
-      if (ownership?.problem || ownership?.issueOpen !== true || !Array.isArray(ownership.claims) ||
-          ownership.claims.some((c) => !c?.claimId || !Number.isSafeInteger(c.commentId) || !claimStamp(c.createdAt)) ||
-          !(ownership.lastBlockedAt === null || claimStamp(ownership.lastBlockedAt)) ||
-          (issue.resumePrNumber && ownership.prState !== 'open') ||
-          ((issue.resumePrNumber || ownership.prNumber) && !Array.isArray(ownership.prLabels))) {
-        return retreatShip(ownership?.problem || 'ownership read was inconclusive')
-      }
-      const winner = pickClaimWinner(ownership.claims, ownership.lastBlockedAt)
-      if (!ownership.claims.some((claim) => claim.claimId === claimId) || !winner) {
-        return skipped('claim released while this run was waiting; another lane owns the issue')
-      }
-      if (winner.claimId !== claimId) return skipped(`claimed by ${winner.claimId} before Ship`)
+      const { ownership, stop } = await confirmOwnership('Ship')
+      if (stop) return stop
       if (budgetReached()) throw new AgentBudgetExceeded(agentCalls)
 
       const freshRisk = issueRisk({ labels: Array.isArray(ownership.issueLabels) ? ownership.issueLabels : [] })
@@ -3079,8 +3096,12 @@ ${output}`, { label: `run error #${issue.number}`, phase: stage, model: 'haiku',
   } catch (e) {
     // A throw inside the cleanup itself goes to the main loop; a normal block is never cleaned up twice.
     if (issue.inCleanup) throw e
+    if (branching && issue.resumePrNumber) {
+      const { stop } = await confirmOwnership('Branch')
+      if (stop) return stop
+    }
     if (e instanceof AgentBudgetExceeded) return block('Budget', e.message, undefined, true) // block: budget
-    return retreat('Error', String((e && e.message) || '').split('\n')[0].trim() || 'unknown')
+    return retreat(branching ? 'Branch' : 'Error', String(e?.message || '').split('\n')[0].trim() || 'unknown')
   }
 }
 
@@ -3110,7 +3131,7 @@ for (const i of selected.issues) {
   if ((i.labels || []).indexOf(labels.triage) !== -1) {
     log(`Skipped #${i.number}: ${labels.triage}`)
     report.push({ issue: i.number, status: 'skipped', reason: `${labels.triage}: a human sets it ready first` })
-    } else if ((i.resumeBranch || i.resumePrNumber) && (!i.resumeBranch || !Number.isSafeInteger(i.resumePrNumber) || i.resumePrNumber <= 0)) {
+  } else if ((i.resumeBranch || i.resumePrNumber) && (!i.resumeBranch || !Number.isSafeInteger(i.resumePrNumber) || i.resumePrNumber <= 0)) {
     report.push({ issue: i.number, status: 'skipped', reason: 'Select: could not identify the original PR and its head branch' })
   } else queue.push(i)
 }

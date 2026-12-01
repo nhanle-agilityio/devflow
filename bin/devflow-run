@@ -20,7 +20,7 @@
 // Prints one JSON object. Exit 1 means the operation could not run.
 
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -295,17 +295,25 @@ function mergeHeadIdentity() {
 function mergeFromClean(issue, target, options) {
   assertCleanForMerge();
   const record = gitPath(MERGE_RECORD);
-  const start = { issue, branch: currentBranch(), head: commitFor('HEAD'), target };
+  const start = { issue, branch: currentBranch(), head: commitFor('HEAD'), target, nonce: randomUUID() };
+  const marker = '# devflow-merge ' + start.nonce;
   fs.writeFileSync(record, JSON.stringify(start));
   try {
-    return gitResult('-c', 'merge.autostash=false', '-c', 'rerere.enabled=false', 'merge', ...options, target);
+    // Git records the invocation marker in MERGE_MSG even if this process dies before it can record MERGE_HEAD.
+    return gitResult('-c', 'merge.autostash=false', '-c', 'rerere.enabled=false', '-c', 'core.commentString=#',
+      '-c', 'core.commentChar=#', 'merge', ...options, '--cleanup=strip', '-m', "Merge commit '" + target + "'\n\n" + marker, target);
   } finally {
-    if (gitState('MERGE_HEAD') === null) fs.unlinkSync(record);
-    else {
-      // Distinguish this merge from a later manual retry of the same commit after an external abort.
+    if (gitState('MERGE_HEAD') === null) {
+      fs.unlinkSync(record);
+    } else {
+      const message = gitState('MERGE_MSG');
+      if (!message?.split('\n').includes(marker)) {
+        throw new Error(`Cannot verify the merge in ${git('rev-parse', '--show-toplevel').trimEnd()}`);
+      }
       const updated = `${record}.tmp`;
       fs.writeFileSync(updated, JSON.stringify({ ...start, mergeHead: mergeHeadIdentity() }));
       fs.renameSync(updated, record);
+      fs.writeFileSync(gitPath('MERGE_MSG'), message.replace('\n\n' + marker + '\n', '\n'));
     }
   }
 }
@@ -487,8 +495,13 @@ function runPush(args) {
       if (actual !== `${expected}\t${ref}`) return { ok: true, branch, remote, pushed: false };
       throw new Error(push.stderr.trim() || 'git push failed');
     }
+  } else if (options.head !== undefined) {
+    if (commitFor('HEAD') !== options.head) throw new Error('The checked commit is no longer HEAD');
+    git('push', '--no-follow-tags', '--', remote, `${options.head}^{commit}:${ref}`);
+    // A SHA source has no local ref for Git's -u to associate, even though the feature branch still exists.
+    git('config', '--local', '--replace-all', `branch.${branch}.remote`, remote);
+    git('config', '--local', '--replace-all', `branch.${branch}.merge`, ref);
   } else {
-    if (options.head && commitFor('HEAD') !== options.head) throw new Error('The checked commit is no longer HEAD');
     git('push', '-u', '--no-follow-tags', '--', remote, `${ref}:${ref}`);
   }
   return { ok: true, branch, remote, pushed: true };
@@ -706,9 +719,12 @@ function saveMerge(worktree, issuesMatch, message, mergeHead) {
   let recoveryPath;
   try {
     const start = JSON.parse(gitState(MERGE_RECORD));
-    if (!start || !issuesMatch(start.issue) || start.head !== commitFor('HEAD') || start.head !== commitFor('ORIG_HEAD') ||
-        start.branch !== currentBranch() || start.target !== mergeHead.trim() ||
-        (start.mergeHead && start.mergeHead !== mergeHeadIdentity())) {
+    const ownsMerge = start?.mergeHead
+      ? start.mergeHead === mergeHeadIdentity()
+      : typeof start?.nonce === 'string' && start.nonce.length > 0 &&
+        gitState('MERGE_MSG')?.split('\n').includes('# devflow-merge ' + start.nonce);
+    if (!ownsMerge || !issuesMatch(start.issue) || start.head !== commitFor('HEAD') ||
+        start.head !== commitFor('ORIG_HEAD') || start.branch !== currentBranch() || start.target !== mergeHead.trim()) {
       throw new Error('MERGE_HEAD does not match a Devflow merge started in this worktree');
     }
     const recoveryDir = path.resolve(git('rev-parse', '--git-common-dir').trimEnd(), 'devflow-recovery');
