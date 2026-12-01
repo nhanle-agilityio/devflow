@@ -26,6 +26,12 @@ A run is unattended when `$ARGUMENTS` contains `--unattended` (use it in loops: 
 
 In interactive and unattended runs, apply this head-write check immediately before every head write. Refresh the PR and freshly read all issues the PR closes, including those named by closing keywords in the current PR body. Verify the PR is still open on the head and base used to prepare the write. Resolve issue references to their repositories and use the configured `labels.inProgress`. If any issue has that label, defer the write and report each owning issue number. If any read failed or was incomplete, defer the write and retry on a later pass. Recheck after local checks and before every retry. A later pass can proceed once the claim clears. Report a deferred write without posting a reply that says an unpushed fix landed.
 
+## Autopilot requests
+
+When Autopilot supplies a saved trusted request and its comment ID, use unattended mode for the specified same-repository implementing PR. Handle the request after identifying the target in step 0. Use the current PR and linked issue to confirm the request still applies. Apply the head-write check before starting the change. Work on the existing PR branch in the Sync worktree, run all configured checks and repeat the head-write check immediately before pushing a new commit normally. Require a passing result from every check and confirm that the PR is still open on the prepared head SHA and base. Defer a conflicted branch, changed or unreadable evidence, active claims and decisions that need a human. The review-thread round limit in step 5 applies to the ordinary Sync pass.
+
+Include the commit trailer `Devflow-Autopilot-Request: <id>` on the commit that completes the request. Read the paginated commits on the PR before applying or retrying a request and reuse a verified pushed commit with that trailer as its outcome. Return the PR and commit SHA to Autopilot after confirming the push on the PR head. If the PR merged, return the verified applied outcome if present. Otherwise return the verified merge to Autopilot so it can reconcile or create the linked follow-up. An incomplete read or ambiguous write is a deferral.
+
 ## 0. Targets
 
 - Explicit `#pr` numbers in `$ARGUMENTS` are the targets.

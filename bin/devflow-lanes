@@ -12,6 +12,8 @@ none) are dropped before grouping and listed in "ignoredHotspots".
 Issues that share a hotspot (exact path, trimmed) or form a linear dependency link share a lane.
 A linear link has one in-set child per parent and one in-set parent per child.
 Fan-out and multi-parent children go to "stacked" unless joined by a hotspot.
+Autopilot can supply "requiredParents" (a subset of "dependsOn") on an issue. Each required parent
+must appear earlier in the same lane. Other dependency links still guide grouping and order.
 inside a lane, parents come first, ties by issue number. Lanes are sorted by smallest issue number; lanes
 beyond maxLanes (default 3) go to "deferred". Per lane, "ignoredTouched" lists the ignored hotspots (exact path) that
 the lane's issues name and an earlier lane's issues also name, sorted ([] when none). Prints {"lanes", "deferred", "stacked", "ignoredHotspots", "warnings"} as JSON.
@@ -43,10 +45,14 @@ function validate(input) {
       throw new Error(`issues[${i}].hotspots must be an array of strings`);
     if (!Array.isArray(dependsOn) || dependsOn.some((d) => !isPosInt(d)))
       throw new Error(`issues[${i}].dependsOn must be an array of positive integers`);
+    const { requiredParents } = raw;
+    if (requiredParents !== undefined && (!Array.isArray(requiredParents) || requiredParents.some((d) => !dependsOn.includes(d))))
+      throw new Error(`issues[${i}].requiredParents must be a subset of dependsOn`);
     return {
       number: raw.number,
       hotspots: [...new Set(hotspots.map((h) => h.trim()).filter(Boolean))],
       dependsOn: [...new Set(dependsOn)],
+      requiredParents,
     };
   });
   return { maxLanes, ignoreHotspots: ignoreHotspots.map((g) => g.trim()).filter(Boolean), issues };
@@ -117,8 +123,9 @@ function planLanes(input) {
   }
   // Any other child waits for its parents' PRs, unless hotspots already put it in the same lane as every in-set parent.
   const stacked = new Map();
-  for (const [issue, deps] of parentsByIssue) {
-    if (deps.some((d) => find(d) !== find(issue))) stacked.set(issue, deps);
+  for (const { number, requiredParents } of issues) {
+    const deps = parentsByIssue.get(number);
+    if (requiredParents === undefined && deps.some((d) => find(d) !== find(number))) stacked.set(number, deps);
   }
 
   const groups = new Map();
@@ -130,8 +137,10 @@ function planLanes(input) {
   }
 
   const warnings = [];
-  const all = [...groups.values()].map((members) => {
+  const all = [];
+  for (const members of groups.values()) {
     const nums = new Set(members.map((m) => m.number));
+    const requiredByNumber = new Map(members.map((m) => [m.number, m.requiredParents]));
     const deps = new Map(
       members.map((m) => [m.number, new Set(m.dependsOn.filter((d) => nums.has(d) && d !== m.number))]),
     );
@@ -149,12 +158,20 @@ function planLanes(input) {
         left.clear();
       }
     }
+    const scheduled = new Set();
+    for (const number of order) {
+      const required = requiredByNumber.get(number);
+      if (required?.some((d) => !scheduled.has(d))) stacked.set(number, required);
+      else scheduled.add(number);
+    }
+    if (!scheduled.size) continue;
+    const included = members.filter((m) => scheduled.has(m.number));
     const counts = new Map();
-    for (const m of members) for (const h of m.hotspots) counts.set(h, (counts.get(h) || 0) + 1);
+    for (const m of included) for (const h of m.hotspots) counts.set(h, (counts.get(h) || 0) + 1);
     const sharedHotspots = [...counts].filter(([, c]) => c > 1).map(([h]) => h).sort();
-    const named = new Set(members.flatMap((m) => m.ignoredNamed));
-    return { issues: order, sharedHotspots, named, min: Math.min(...nums) };
-  });
+    const named = new Set(included.flatMap((m) => m.ignoredNamed));
+    all.push({ issues: [...scheduled], sharedHotspots, named, min: Math.min(...scheduled) });
+  }
   all.sort((a, b) => a.min - b.min);
 
   // ignoredTouched: ignored hotspots (exact path) this lane names that an earlier lane also names.

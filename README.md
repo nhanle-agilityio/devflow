@@ -39,7 +39,7 @@ After a merge, run accept, report, or release as needed.
 | `/devflow:init` | Set up a project and optionally install GitHub workflows. |
 | `/devflow:spec` | Create an epic and tasks, or use `--file` for a spec PR. Both modes extract shared groundwork into foundation tasks, record dependencies only on code or files a task uses, and warn when a task has 3 or more dependents. |
 | `/devflow:approve` | Approve an epic so eligible tasks can become ready. |
-| `/devflow:autopilot #<epic>` | Run an approved epic in a self-paced loop until all its sub-issues close. |
+| `/devflow:autopilot #<epic>` | Run an approved epic until its current sub-issues close and trusted requests have recorded outcomes. |
 | `/devflow:next-task` | Test, implement, review, and open PRs for ready issues. |
 | `/devflow:dispatch` | Run independent lanes in separate worktrees. Use `/devflow:dispatch --plan` to preview. |
 | `/devflow:sync` | Update PR branches, retarget stacked PRs, and address review threads. |
@@ -56,6 +56,8 @@ Eligible `risk:low` issues take a short path with a failing test first, then che
 With `/devflow:dispatch`, linear dependency links share a lane. Hub children (several children of one parent) and multi-parent children wait in `stacked` and start in parallel once their parents have open PRs with commits ahead of their base. Their work stacks on the parent branch, or on an integration commit when several parent PRs are open. Shared hotspots keep work in the same lane. For readiness, a `Depends on #n` dependency is satisfied when #n is closed, or is open, not `agent:blocked`, and has an open PR whose head is ahead of its base. This is separate from the merge gate's rule below.
 
 After approval, run `/devflow:autopilot #<epic>` to sync PRs, apply collaborator answers and start eligible lanes. The epic's plan comment shows waiting reasons, stalled work and the remaining agent budget. Run the command again after an interruption to resume from that comment. Init and Doctor check issue event access for Sync conflict holds and Autopilot reopen history. If the selected GitHub MCP server lacks an event tool, authenticate `gh` for the project repository. Dispatch and Autopilot resume an idle lane in its existing worktree. A paused lane keeps its worktree.
+
+Autopilot refreshes native and body-linked children each tick and again before the final report. Each working or blocked lane session in the repository uses one slot, and a ready dependency chain can run in one lane. The Monitor wakes the loop on lane changes, including fast completions detected before it arms. Temporary preflight failures schedule another tick. Autopilot keeps trusted requests in the plan and hands queued requests on review issues to Sync for the existing PR. If the PR merges before a request is applied, Autopilot records a linked follow-up.
 
 ## Install
 
