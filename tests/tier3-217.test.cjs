@@ -1,7 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+const { once } = require('node:events');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -16,6 +17,7 @@ const root = path.join(__dirname, '..');
 const enginePath = path.join(root, 'workflows', 'next-task-engine.js');
 const baselinePath = path.join(__dirname, 'fixtures', 'tier3-217-baseline.json');
 const scanPath = path.join(root, 'bin', 'devflow-scan');
+const runnerPath = path.join(root, 'bin', 'devflow-run');
 const checks = [
   { name: 'test', run: 'cd web && make test | tee results.log' },
   { name: 'lint', run: './bin/check scripts/lint.sh || .venv/bin/ruff check .' },
@@ -139,7 +141,7 @@ function scanFixture(t) {
   }));
 }
 
-// Captured from the original 199,744-character engine and its scanner CLI before T1.
+// Captured before T1. T7, T10 and T11 update only their changed prompt and option digests.
 const baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
 
 test('TC1 engine source is at most 185,000 JavaScript characters', () => {
@@ -550,4 +552,443 @@ test('TC9 a merge-race request defers Finish, reuses its follow-up, and appears 
   assert.match(skill, /devflow-autopilot-request[\s\S]*?reuse[\s\S]*?before creating/i);
   const finish = skill.split('## 4. Finish')[1];
   assert.match(finish, /comment window[\s\S]*?queued requests[\s\S]*?final report[\s\S]*?follow-up/i);
+});
+
+function laneFixture(t, overrides = {}) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'devflow-217-lane-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cwd = path.join(dir, 'lane');
+  fs.mkdirSync(cwd);
+  const gitAt = (directory, ...args) => execFileSync('git', args, { cwd: directory, encoding: 'utf8' }).trim();
+  const git = (...args) => gitAt(cwd, ...args);
+  const write = (file, content) => {
+    const target = path.join(cwd, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, content);
+  };
+  const commit = (file, content, subject) => {
+    write(file, content);
+    git('add', '--', file);
+    git('commit', '-qm', subject);
+    return git('rev-parse', 'HEAD');
+  };
+  const config = { ...CFG, ...overrides };
+  git('init', '-q', '-b', config.baseBranch);
+  git('config', 'user.name', 'Devflow Test');
+  git('config', 'user.email', 'devflow@example.test');
+  git('config', 'commit.gpgsign', 'false');
+  git('init', '-q', '--bare', path.join(dir, 'remote.git'));
+  git('remote', 'add', config.github.remote, path.join(dir, 'remote.git'));
+  commit('.claude/devflow.json', JSON.stringify(config), 'Config');
+  commit('packages.lock', 'base\n', 'Initial lockfile');
+  git('push', '-q', config.github.remote, config.baseBranch);
+
+  const invoke = (directory, args, { input, env = process.env } = {}) => {
+    const result = spawnSync(process.execPath, [runnerPath, ...args], { cwd: directory, input, env, encoding: 'utf8', timeout: 10000 });
+    assert.ifError(result.error);
+    assert.ok(result.stdout, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const command = (directory, prompt, subcommand) => {
+    const line = prompt.match(new RegExp('Run exactly: `([^\\n]*devflow-run" ' + subcommand + '\\b[^`\\n]*)`'))?.[1];
+    assert.ok(line, prompt);
+    return JSON.parse(execFileSync('/bin/sh', ['-c', line.replace(/"\/plugin\/bin\/devflow-run"/, JSON.stringify(runnerPath)) + ' || test "$?" -eq 1'], {
+      cwd: directory, encoding: 'utf8', timeout: 10000,
+    }));
+  };
+  return { dir, cwd, git, gitAt, write, commit, config, invoke, command };
+}
+
+const selectedIssue = (fields = {}) => ({ number: 7, title: 'Keep it working', labels: ['risk:low'], body: '', dependsOn: [], parents: [], ...fields });
+const selectedReply = (issue) => ({ issues: [issue], skipped: [] });
+const parentInfo = (name, prNumber = 12) => ({ issue: prNumber - 1, prNumber, inRun: false, branch: name, headRepo: 'o/r', risk: 'low' });
+
+test('TC10 Branch pins a single parent for Scan and Review while Ship reads the live PR', async (t) => {
+  const repo = laneFixture(t, { github: { ...CFG.github, remote: 'upstream' }, baseBranch: 'integration' });
+  const parent = 'feat/11-parent';
+  repo.git('switch', '-q', '-c', parent);
+  const sha = repo.commit('packages.lock', 'parent\n', 'feat(#11): change lockfile');
+  repo.git('push', '-q', 'upstream', parent);
+  repo.git('switch', '-q', 'integration');
+  const issue = selectedIssue({ parents: [parentInfo(parent)] });
+  const env = makeEnv({ prs: [onBase(12, { head: branch(parent), merged: true, merged_at: tickTime })] });
+  let branchReply;
+  let scan;
+  let comparison;
+  let shipRead;
+  const { rep, calls } = await run({ ...BASE, config: repo.config, issues: [7] }, {
+    labels: ['risk:low'],
+    agentResult: async (prompt, { label }) => {
+      if (label === 'select issues') return selectedReply(issue);
+      if (label === 'branch #7') {
+        branchReply = repo.command(repo.cwd, prompt, 'branch');
+        repo.git('push', '-q', 'upstream', '--delete', parent);
+        repo.git('fetch', '-q', '--prune', 'upstream');
+        repo.git('branch', '-D', parent);
+        assert.equal(repo.git('for-each-ref', '--format=%(refname)', 'refs/remotes/upstream/' + parent), '');
+        return branchReply;
+      }
+      if (label === 'scan #7') {
+        const ref = prompt.match(/devflow-scan" (\S+)/)[1];
+        const result = spawnSync(process.execPath, [scanPath, ref], { cwd: repo.cwd, encoding: 'utf8' });
+        scan = JSON.parse(result.stdout);
+        return scan;
+      }
+      if (label.startsWith('review #7')) {
+        const ref = prompt.match(/git diff (\S+)\.\.\.HEAD/)?.[1];
+        comparison = spawnSync('git', ['diff', ref + '...HEAD'], { cwd: repo.cwd, encoding: 'utf8' }).status;
+      }
+      if (label.startsWith('ship #7')) {
+        shipRead = (await env.github.rest.pulls.get({ pull_number: 12 })).data;
+        return { ok: true, prNumber: 107, url: 'u7', unstacked: shipRead.base.ref === 'integration' && !!shipRead.merged_at };
+      }
+    },
+  });
+  assert.equal(scan?.scanned, true, scan?.error);
+  assert.equal(comparison, 0);
+  assert.match(calls.find(({ l }) => l.startsWith('review #7')).prompt, new RegExp(sha));
+  assert.match(calls.find(({ l }) => l.startsWith('ship #7')).prompt, /Read PR #12.*use base integration/);
+  assert.equal(rep[0].risk, 'low');
+  assert.equal(rep[0].status, 'pr');
+  assert.equal(shipRead.base.ref, 'integration');
+
+  const reused = await run({ ...BASE, config: repo.config, issues: [7] }, {
+    labels: issue.labels,
+    parents: issue.parents,
+    resumeBranch: 'feat/7-keep-it-working',
+    branch: { parentSha: sha },
+    shipRead: { prBase: shipRead.base.ref },
+  });
+  assert.match(reused.calls.find(({ l }) => l.startsWith('ship #7')).prompt, /intended base is integration\b/);
+});
+
+test('TC10 a renamed retry uses its verified custom branch and linked worktree', async (t) => {
+  const repo = laneFixture(t, { branchPattern: 'work/{issue}-{slug}', commitScope: 'api' });
+  const old = 'work/7-keep-it-working';
+  const linked = path.join(repo.dir, 'linked worktree');
+  repo.git('worktree', 'add', '-q', '--detach', linked, 'origin/main');
+  const issue = selectedIssue();
+  let checkpoint;
+  const first = await run({ ...BASE, config: repo.config, isolated: true, startBranch: '', issues: [7] }, {
+    labels: issue.labels,
+    agentResult(prompt, { label }) {
+      if (label === 'select issues') return selectedReply(issue);
+      if (label === 'branch #7') {
+        const result = repo.command(linked, prompt, 'branch');
+        assert.equal(result.branch, old);
+        repo.gitAt(linked, 'commit', '-q', '--allow-empty', '-m', 'feat(api): earlier work');
+        return result;
+      }
+      if (label === 'implement #7') return { status: 'blocked', blockedReason: 'Temporary implementation failure' };
+      if (label === 'retreat #7') {
+        checkpoint = prompt;
+        return { ok: true };
+      }
+    },
+  });
+  assert.match(first.rep[0].reason, /^retry:/);
+  assert.match(checkpoint, /<!-- devflow-retry count=1 -->.*Branch: work\/7-keep-it-working/s);
+  const renamed = selectedIssue({ title: 'Rename the issue', retryBranch: old });
+  const args = { ...BASE, config: repo.config, isolated: true, startBranch: '', issues: [7] };
+  const planned = await run({ ...args, planIsolated: true }, {
+    agentResult: (_, { label }) => label === 'select issues' ? selectedReply(renamed) : undefined,
+  });
+  const lookup = planned.rep.issues[0];
+  const cliArgs = ['branch', '--locate', '--issue', '7', '--name', lookup.branch, '--from', lookup.from,
+    '--parents', lookup.parents, '--prefix', lookup.prefix, '--retry-branch', lookup.retryBranch];
+  const found = repo.invoke(repo.cwd, cliArgs);
+  assert.deepEqual(found, { ok: true, branch: old, exists: true, worktree: linked, retryBranch: old });
+  const again = await run({ ...args, isolatedBranches: { 7: found } }, {
+    labels: renamed.labels,
+    agentResult(prompt, { label }) {
+      if (label === 'select issues') return selectedReply(renamed);
+      if (label === 'branch #7') return repo.command(linked, prompt, 'branch');
+    },
+  });
+  assert.equal(again.rep[0].branch, old);
+  assert.match(again.rep[0].notes.join('\n'), /1 earlier commit|1 commit/);
+  const localBranch = repo.invoke(linked, [
+    'branch', '--issue', '7', '--name', lookup.branch, '--from', lookup.from,
+    '--parents', lookup.parents, '--retry-branch', old,
+  ]);
+  assert.equal(localBranch.action, 'resumed');
+  assert.equal(localBranch.branch, old);
+
+  repo.git('branch', 'work/8-unrelated', old);
+  for (const invalid of ['work/8-unrelated', 'main', 'missing']) {
+    const rejected = repo.invoke(repo.cwd, [...cliArgs.slice(0, -1), invalid]);
+    assert.deepEqual(rejected, { ok: true, branch: lookup.branch, exists: false, worktree: null }, invalid);
+  }
+  const withoutCheckpoint = await run({ ...args, planIsolated: true }, {
+    agentResult: (_, { label }) => label === 'select issues' ? selectedReply(selectedIssue({ title: renamed.title })) : undefined,
+  });
+  assert.equal(withoutCheckpoint.rep.issues[0].retryBranch, undefined);
+  assert.equal(withoutCheckpoint.rep.issues[0].branch, lookup.branch);
+  const withPr = await run({ ...args, planIsolated: true }, {
+    agentResult: (_, { label }) => label === 'select issues'
+      ? selectedReply({ ...renamed, resumeBranch: 'work/7-active-pr', resumePrNumber: 107 }) : undefined,
+  });
+  assert.equal(withPr.rep.issues[0].branch, 'work/7-active-pr');
+  assert.equal(withPr.rep.issues[0].requireExisting, true);
+  assert.equal(withPr.rep.issues[0].retryBranch, undefined);
+});
+
+test('TC11 redRun expands absolute QA paths from the detached QA commit', async (t) => {
+  for (const chooseNamed of [true, false]) {
+    const red = { name: chooseNamed ? 'integration TEST' : 'unit', run: 'true', redRun: 'sh {files}' };
+    const first = { name: 'lint', run: 'true', redRun: 'echo wrong check' };
+    const repo = laneFixture(t, { checks: chooseNamed ? [first, red] : [red, first] });
+    repo.git('switch', '-q', '-c', 'feat/7-test');
+    const file = "tests/it's red.sh";
+    const qa = path.join(repo.cwd, file);
+    repo.write(file, 'cd "$(dirname "$0")/.."\nif test -f implementation; then echo live; else echo detached; exit 1; fi\n');
+    repo.write('implementation', 'present in the implementation commit');
+    let payload;
+    await run({ ...BASE, config: repo.config, issues: [7] }, {
+      qaFiles: [qa],
+      devOut: { filesChanged: ['implementation'] },
+      agentResult(prompt, { label }) {
+        if (label === 'commit #7') payload = JSON.parse(prompt.split("<<'DEVFLOW_COMMIT_JSON'\n")[1].split('\nDEVFLOW_COMMIT_JSON')[0]);
+      },
+    });
+    assert.ok(payload);
+    const result = repo.invoke(repo.cwd, ['commit'], { input: JSON.stringify(payload) });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.redConfirmed, true, result.redOutput);
+    assert.equal(result.redOutput, 'detached');
+    assert.equal(payload.testCommand, red.redRun);
+  }
+});
+
+test('TC12 isolated lanes prepare the integrated and reused checkout before checks and retain failures', async (t) => {
+  const setup = 'cat packages.lock > .installed';
+  const check = 'cmp packages.lock .installed';
+  const repo = laneFixture(t, { worktree: { setup: [setup] }, checks: [{ name: 'test', run: check }] });
+  const parent = 'feat/11-parent';
+  repo.git('switch', '-q', '-c', parent);
+  repo.commit('packages.lock', 'parent\n', 'feat(#11): dependencies');
+  repo.git('push', '-q', 'origin', parent);
+  repo.git('switch', '-q', 'main');
+  const linked = path.join(repo.dir, 'isolated');
+  repo.git('worktree', 'add', '-q', '--detach', linked, 'origin/main');
+  let prepared;
+  let checked;
+  const args = { ...BASE, isolated: true, startBranch: '', config: repo.config, issues: [7] };
+  const replies = (issue, simulateSetup = () => repo.invoke(linked, ['worktree', 'setup'])) => ({
+    labels: issue.labels,
+    agentResult(prompt, { label }) {
+      if (label === 'select issues') return selectedReply(issue);
+      if (label === 'branch #7') return repo.command(linked, prompt, 'branch');
+      if (label === 'setup #7') {
+        assert.match(prompt, /devflow-run" worktree setup\b/);
+        prepared = simulateSetup();
+        return prepared;
+      }
+      if (label.startsWith('check #7')) checked = repo.invoke(linked, ['check']);
+    },
+  });
+  const stacked = selectedIssue({ parents: [parentInfo(parent)] });
+  const first = await run(args, replies(stacked));
+  assert.equal(first.rep[0].status, 'pr');
+  assert.equal(prepared?.ok, true);
+  assert.equal(checked?.passed, true);
+  assert.equal(fs.readFileSync(path.join(linked, '.installed'), 'utf8'), 'parent\n');
+
+  fs.unlinkSync(path.join(linked, '.installed'));
+  prepared = checked = undefined;
+  const reused = await run(args, replies(stacked));
+  assert.equal(reused.rep[0].status, 'pr');
+  assert.equal(prepared?.ok, true);
+  assert.equal(checked?.passed, true);
+  assert.equal(fs.readFileSync(path.join(linked, '.installed'), 'utf8'), 'parent\n');
+
+  fs.unlinkSync(path.join(linked, '.installed'));
+  const failing = 'echo cannot install >&2; exit 9';
+  const cfgPath = path.join(linked, '.claude/devflow.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...repo.config, worktree: { setup: [failing] } }));
+  repo.gitAt(linked, 'add', '--', '.claude/devflow.json');
+  repo.gitAt(linked, 'commit', '-qm', 'feat(#7): configure failing setup');
+  checked = undefined;
+  const failed = await run({ ...args, config: { ...repo.config, worktree: { setup: [failing] } } }, replies(stacked));
+  assert.equal(failed.rep[0].preserveWorktree, true);
+  assert.match(failed.rep[0].reason, /echo cannot install/);
+  assert.equal(checked, undefined);
+  assert.ok(fs.existsSync(linked));
+});
+
+test('TC12 multi-parent integration prepares the merged checkout before integration checks', async (t) => {
+  const repo = laneFixture(t, {
+    worktree: { setup: ['cat packages.lock > .installed'] },
+    checks: [{ name: 'test', run: 'cmp packages.lock .installed' }],
+  });
+  repo.commit('.gitignore', '.installed\n', 'Ignore generated setup output');
+  repo.git('push', '-q', 'origin', 'main');
+  repo.git('switch', '-q', '-c', 'parent-lock');
+  repo.commit('packages.lock', 'new dependencies\n', 'feat(#11): lockfile');
+  repo.git('push', '-q', 'origin', 'parent-lock');
+  repo.git('switch', '-q', '-c', 'parent-other', 'main');
+  repo.commit('parent.txt', 'change\n', 'feat(#12): unrelated change');
+  repo.git('push', '-q', 'origin', 'parent-other');
+  repo.git('switch', '-q', 'main');
+  const linked = path.join(repo.dir, 'multi-parent');
+  repo.git('worktree', 'add', '-q', '--detach', linked, 'origin/main');
+  const issue = selectedIssue({ parents: [parentInfo('parent-lock'), parentInfo('parent-other', 13)] });
+  const { rep } = await run({ ...BASE, isolated: true, startBranch: '', config: repo.config, issues: [7] }, {
+    labels: issue.labels,
+    agentResult(prompt, { label }) {
+      if (label === 'select issues') return selectedReply(issue);
+      if (label === 'branch #7') return repo.command(linked, prompt, 'branch');
+      if (label === 'integrate #7') {
+        assert.match(prompt, /After all merges[^\n]*worktree setup[\s\S]*run every configured check/i);
+        for (const parent of issue.parents) {
+          const result = repo.invoke(linked, ['merge', '--issue', '7', '--ref', 'origin/' + parent.branch]);
+          assert.equal(result.ok, true, result.error);
+        }
+        const setup = repo.command(linked, prompt, 'worktree');
+        assert.equal(setup.ok, true, setup.error);
+        assert.equal(repo.invoke(linked, ['check']).passed, true);
+        const baseline = repo.invoke(linked, ['baseline', '--save', '--branch', 'feat/7-keep-it-working']);
+        assert.equal(baseline.ok, true, baseline.error);
+        return { ...baseline, integrationSha: repo.gitAt(linked, 'rev-parse', 'HEAD'), merged: issue.parents.map(({ branch }) => branch) };
+      }
+    },
+  });
+  assert.equal(rep[0].status, 'pr');
+  assert.equal(fs.readFileSync(path.join(linked, '.installed'), 'utf8'), 'new dependencies\n');
+});
+
+test('TC12 unattended Sync prepares each effective checkout after switches and conflict integration', (t) => {
+  const skill = readSkill('sync');
+  const fresh = skill.match(/\*\*Fresh worktree\.\*\*[^\n]+/)[0];
+  const conflicts = skill.split('## 3. Conflicts')[1].split('## 4. Review')[0];
+  assert.doesNotMatch(fresh, /then run each `worktree.setup`/);
+  assert.match(skill, /devflow-run"? worktree setup/);
+  assert.match(skill, /prepare again.*(?:checkout|branch|integration)/i);
+  assert.match(conflicts, /Resolve each conflict[\s\S]*setup[\s\S]*Run every command in `checks`/i);
+  assert.match(skill, /setup fails[^\n]+failing command/i);
+
+  const setup = 'cat packages.lock > .installed';
+  const repo = laneFixture(t, { worktree: { setup: [setup] }, checks: [{ name: 'test', run: 'cmp packages.lock .installed' }] });
+  const sync = path.join(repo.dir, 'sync');
+  repo.git('switch', '-q', '-c', 'parent');
+  repo.commit('packages.lock', 'integrated\n', 'Parent dependencies');
+  repo.git('switch', '-q', 'main');
+  repo.git('branch', 'pr-head');
+  repo.git('worktree', 'add', '-q', '--detach', sync, 'origin/main');
+  repo.gitAt(sync, 'switch', '-q', 'pr-head');
+  assert.equal(repo.invoke(sync, ['worktree', 'setup']).ok, true);
+  repo.gitAt(sync, 'merge', '--ff-only', 'parent');
+  assert.equal(repo.invoke(sync, ['check']).passed, false);
+  assert.equal(repo.invoke(sync, ['worktree', 'setup']).ok, true);
+  assert.equal(repo.invoke(sync, ['check']).passed, true);
+  assert.equal(fs.readFileSync(path.join(sync, '.installed'), 'utf8'), 'integrated\n');
+});
+
+test('TC13 a renewable lease excludes contenders after 30 minutes and rejects stale tokens after owner loss', async (t) => {
+  const repo = laneFixture(t);
+  const clock = path.join(repo.dir, 'clock');
+  const preload = path.join(repo.dir, 'clock.cjs');
+  fs.writeFileSync(clock, '0');
+  fs.writeFileSync(preload, `const fs = require('node:fs');
+    const now = Date.now;
+    Date.now = () => now() + Number(fs.readFileSync(${JSON.stringify(clock)}, 'utf8'));
+    const interval = setInterval;
+    global.setInterval = (fn, ms, ...args) => interval(fn, Math.min(ms, 25), ...args);
+  `);
+  const env = { ...process.env, NODE_OPTIONS: '--require=' + preload };
+  const owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => owner.kill());
+  const lock = (action, ...args) => repo.invoke(repo.cwd, ['lock', action, '--name', 'verify', ...args], { env });
+  const acquire = (pid) => lock('acquire', '--wait', '0', '--owner-pid', String(pid));
+  const first = acquire(owner.pid);
+  assert.equal(first.acquired, true, first.error);
+  assert.match(first.token, /^[a-f0-9-]{36}$/);
+  assert.equal(acquire(process.pid).acquired, false);
+  fs.writeFileSync(clock, String(31 * 60 * 1000));
+  let attempt;
+  for (let i = 0; i < 25; i++) {
+    attempt = acquire(process.pid);
+    assert.equal(attempt.acquired, false);
+    if (Date.parse(attempt.renewedAt) > Date.now() + 30 * 60 * 1000) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.ok(Date.parse(attempt.renewedAt) > Date.now() + 30 * 60 * 1000, 'keeper has renewed using the advanced clock');
+  const exited = once(owner, 'exit');
+  owner.kill('SIGKILL');
+  await exited;
+  const replacement = acquire(process.pid);
+  assert.equal(replacement.acquired, true, replacement.error);
+  assert.notEqual(replacement.token, first.token);
+  try {
+    assert.equal(lock('renew', '--token', first.token).renewed, false);
+    assert.equal(lock('release', '--token', first.token).released, false);
+    assert.equal(acquire(process.pid).acquired, false);
+  } finally {
+    assert.equal(lock('release', '--token', replacement.token).released, true);
+  }
+});
+
+test('TC13 Verify and Autopilot pass the acquired owner token to release', async () => {
+  const config = { ...CFG, verify: { modes: ['http'], devServer: { run: 'true', url: 'http://127.0.0.1:8080' } } };
+  const { calls } = await run({ ...BASE, config, issues: [7] }, { labels: ['needs-e2e'] });
+  const verify = calls.find(({ l }) => l.startsWith('verify')).prompt;
+  for (const [instructions, name] of [[verify, 'verify'], [readSkill('autopilot'), 'autopilot-<epic>']]) {
+    assert.ok(instructions.includes('lock acquire --name ' + name));
+    assert.match(instructions, new RegExp('lock release --name ' + name + ' --token <token>'));
+  }
+});
+
+test('TC13 a registered Verify command keeps the lease until it stops', async (t) => {
+  const repo = laneFixture(t, { verify: { devServer: { run: 'touch serving; while :; do sleep 1; done' } } });
+  const lock = (action, ...args) => repo.invoke(repo.cwd, ['lock', action, '--name', 'verify', ...args]);
+  const { token } = lock('acquire', '--wait', '0', '--owner-pid', String(process.pid));
+  assert.ok(token);
+  const tokenArgs = ['--token', token];
+  const serving = spawn(process.execPath, [runnerPath, 'lock', 'serve', '--name', 'verify', ...tokenArgs], {
+    cwd: repo.cwd, stdio: 'ignore',
+  });
+  const done = once(serving, 'exit');
+  try {
+    for (let i = 0; i < 100 && !fs.existsSync(path.join(repo.cwd, 'serving')); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(fs.existsSync(path.join(repo.cwd, 'serving')));
+    assert.equal(lock('release', ...tokenArgs).released, false);
+    assert.equal(lock('acquire', '--wait', '0').acquired, false);
+  } finally {
+    assert.equal(lock('stop', ...tokenArgs).stopped, true);
+    assert.equal(lock('release', ...tokenArgs).released, true);
+    await done;
+  }
+});
+
+test('TC14 Select accepts context-only answer PRs and holds or resumes implementing PRs', async () => {
+  const issue = selectedIssue();
+  for (const [prs, outcome] of [
+    [[makePr(30, { body: 'Refs #7', head: branch('spec/answer-7') })], 'eligible'],
+    [[makePr(31, { body: 'Also mentions #7', head: branch('feat/7-keep-it-working') })], 'hold'],
+    [[makePr(32, { body: 'Fixes #7', head: branch('other-branch') })], 'hold'],
+    [[makePr(30, { body: 'Refs #7', head: branch('spec/answer-7') }),
+      makePr(33, { body: 'Closes #7', head: branch('feat/7-keep-it-working'), labels: [{ name: 'devflow' }] })], 'resume'],
+  ]) {
+    const env = makeEnv({ prs });
+    const result = await run({ ...BASE, issues: [7], isolated: true, planIsolated: true }, {
+      async agentResult(prompt, { label }) {
+        if (label !== 'select issues') return;
+        const { data } = await env.github.rest.pulls.list({ state: 'open' });
+        const contextOnlyAllowed = /only .*implementing PRs/i.test(prompt) && /Refs #<n>/.test(prompt);
+        const implementing = data.filter(({ head, body }) => /(?:Closes|Fixes) #7/.test(body) ||
+          head.ref === 'feat/7-keep-it-working' || (!contextOnlyAllowed && body.includes('#7')));
+        const [pr] = implementing;
+        if (!pr) return selectedReply(issue);
+        if (implementing.length === 1 && pr.labels.some(({ name }) => name === 'devflow') &&
+            pr.head.repo.full_name === 'o/r' && /Closes #7/.test(pr.body)) {
+          return selectedReply({ ...issue, resumeBranch: pr.head.ref, resumePrNumber: pr.number });
+        }
+        return { issues: [], skipped: [{ number: 7, reason: 'open implementing PR' }] };
+      },
+    });
+    assert.equal(result.rep.issues.length, outcome === 'hold' ? 0 : 1, outcome);
+    assert.equal(result.rep.issues[0]?.requireExisting === true, outcome === 'resume', outcome);
+  }
 });

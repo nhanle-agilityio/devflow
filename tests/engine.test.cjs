@@ -178,10 +178,10 @@ test('verify takes the lock unless verify.lock is false', async () => {
   const cfg = { ...CFG, verify: { modes: ['http'], devServer: { run: 'make run', url: 'http://127.0.0.1:5050' } } };
   // Verify runs for UI changes, e2e labels or http rows; a UI change is the simplest trigger here.
   let r = await run({ ...BASE, config: cfg, issues: [1] }, { devOut: { touchesUi: true } });
-  assert.match(prompt(r.calls, 'verify'), /devflow-verify\.lock/);
+  assert.match(prompt(r.calls, 'verify'), /lock acquire --name verify/);
   r = await run({ ...BASE, config: { ...cfg, verify: { ...cfg.verify, lock: false } }, issues: [1] }, { devOut: { touchesUi: true } });
   assert.ok(has(r.calls, 'verify'));
-  assert.doesNotMatch(prompt(r.calls, 'verify'), /devflow-verify\.lock/);
+  assert.doesNotMatch(prompt(r.calls, 'verify'), /lock acquire --name verify/);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1116,7 +1116,7 @@ test('test_t8_10_an_issue_in_review_is_not_selected_or_claimed', async () => {
 // T8.11 (Decision 2026-11-13): reused stacked PR retargets to the base when step 1b finds the parent merged.
 test('test_t8_11_reused_stacked_pr_retargets_to_base_when_parent_merged', async () => {
   const parents = () => [{ issue: 9, prNumber: 90, branch: 'feat/9-p', headRepo: 'o/r', risk: 'low', inRun: false }];
-  const { calls } = await run({ ...BASE, issues: [1] }, { parents, shipRead: { prNumber: 101, prLabels: [] } });
+  const { calls } = await run({ ...BASE, issues: [1] }, { parents, shipRead: { prNumber: 101, prLabels: [], prBase: 'feat/9-p' } });
   const p = prompt(calls, 'ship');
   const s = step0(calls);
   assert.match(s, /feat\/9-p/, 'step 0 names the parent branch as the normal base');

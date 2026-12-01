@@ -22,8 +22,8 @@
       "calls": [
         {
           "label": "select issues",
-          "prompt": "437f813b6db0b79fd60b04ea206aa781d0ca4538625acf9a82bfa5b0b4a21bc4",
-          "options": "bb72834dbf551b81c908425dbe3098360dc2c9fddcde135c195faba494e7e1ea"
+          "prompt": "4a9efefe3161359cff5c08166f1f096a832c7d71a61ae223ae00bfa461c31739",
+          "options": "345b553202fa3f36a63f2a6653e3cc6d08a3dcf54574fd7e54cfcf3f26e3ed46"
         },
         {
           "label": "claim #1",
@@ -33,7 +33,7 @@
         {
           "label": "branch #1",
           "prompt": "726aaaec648f06f867bad35737160fbfc13f68f3c7a94c9a911544de47fbabe1",
-          "options": "e8bbf6df21c6d664f3198900ba7b253ba8bf270da20003916dd7fdbfa22a4bfa"
+          "options": "f37a9285adb58fc907c3b8af0f85db078b3354845ddbc8a95c908fa2bf8f34fe"
         },
         {
           "label": "implement #1",
@@ -62,7 +62,7 @@
         },
         {
           "label": "ship #1",
-          "prompt": "b9f2eaf867506f8dc31f78fdb8d4e608ef4afcf0632ec45543f7701840cd18da",
+          "prompt": "81a09c09b5e6151b1eb2d592d2ec9f019b872f95c1d46bce7afbea99da720087",
           "options": "90c7bc38b39344a8c598d9bc72c6a253819bff0602f5bdd5fad436e412e8840e"
         },
         {
@@ -100,8 +100,8 @@
       "calls": [
         {
           "label": "select issues",
-          "prompt": "41810a068178831c2a10adbbe19aba2bbf08083c23a130ee5bf07f3ccb706f16",
-          "options": "bb72834dbf551b81c908425dbe3098360dc2c9fddcde135c195faba494e7e1ea"
+          "prompt": "3f28d26bb3649daf76b339bbc1eee5e438cf619420e365fca25262aa294447df",
+          "options": "345b553202fa3f36a63f2a6653e3cc6d08a3dcf54574fd7e54cfcf3f26e3ed46"
         },
         {
           "label": "claim #1",
@@ -111,7 +111,7 @@
         {
           "label": "branch #1",
           "prompt": "726aaaec648f06f867bad35737160fbfc13f68f3c7a94c9a911544de47fbabe1",
-          "options": "e8bbf6df21c6d664f3198900ba7b253ba8bf270da20003916dd7fdbfa22a4bfa"
+          "options": "f37a9285adb58fc907c3b8af0f85db078b3354845ddbc8a95c908fa2bf8f34fe"
         },
         {
           "label": "plan #1",
@@ -150,7 +150,7 @@
         },
         {
           "label": "verify #1",
-          "prompt": "e36c552cd448a210421728ddccd11705c6ef0c980c9d40fa931ec13c96b7ba60",
+          "prompt": "387851577d272dc3dc12a0cd58521da94dd16ef2e5f970ba4866e20d0be048fe",
           "options": "c22e4cf58fced156a4be364e0c00e63d2847e331b36c61c4efc14d1076865bf4"
         },
         {
@@ -170,7 +170,7 @@
         },
         {
           "label": "ship #1",
-          "prompt": "07547e4152215ca87691aa9d08cb7c6b5e18a528617b6ffefb68d2f3142f86ea",
+          "prompt": "c21739f50ff9f47e0e6bbd6b7bd3a726f00523feb8a89ff64cc851124353763a",
           "options": "2cd338972339899c5823ae0dd9d416c10f5f7df04def63f3919d3e61814d0fcd"
         },
         {
@@ -208,8 +208,8 @@
       "calls": [
         {
           "label": "select issues",
-          "prompt": "437f813b6db0b79fd60b04ea206aa781d0ca4538625acf9a82bfa5b0b4a21bc4",
-          "options": "bb72834dbf551b81c908425dbe3098360dc2c9fddcde135c195faba494e7e1ea"
+          "prompt": "4a9efefe3161359cff5c08166f1f096a832c7d71a61ae223ae00bfa461c31739",
+          "options": "345b553202fa3f36a63f2a6653e3cc6d08a3dcf54574fd7e54cfcf3f26e3ed46"
         },
         {
           "label": "claim #1",
@@ -219,7 +219,7 @@
         {
           "label": "branch #1",
           "prompt": "3839e3b101920a0000dca15e564167a95a16c8513d38f02e2c5a3fe13ad2c801",
-          "options": "e8bbf6df21c6d664f3198900ba7b253ba8bf270da20003916dd7fdbfa22a4bfa"
+          "options": "f37a9285adb58fc907c3b8af0f85db078b3354845ddbc8a95c908fa2bf8f34fe"
         },
         {
           "label": "plan #1",
@@ -253,7 +253,7 @@
         },
         {
           "label": "ship #1",
-          "prompt": "80c235f298de463f1f9baa0bd9d8cd88d606fed94c0e1abb863eb172720a6a95",
+          "prompt": "cdbd7821d16afd4cb1c07664e5c6c1cdf4d4248edf1bf857e33f342a323ddf94",
           "options": "2cd338972339899c5823ae0dd9d416c10f5f7df04def63f3919d3e61814d0fcd"
         },
         {
@@ -293,8 +293,8 @@
       "calls": [
         {
           "label": "select issues",
-          "prompt": "61a071786bc36a0512de349509d2845dd823881be3058350c7670e380bf616ea",
-          "options": "bb72834dbf551b81c908425dbe3098360dc2c9fddcde135c195faba494e7e1ea"
+          "prompt": "6667365783d19722b0c5a02647cabfcf75c24fc03c32e1965c477a60cd343b10",
+          "options": "345b553202fa3f36a63f2a6653e3cc6d08a3dcf54574fd7e54cfcf3f26e3ed46"
         }
       ],
       "logs": []
@@ -339,8 +339,8 @@
       "calls": [
         {
           "label": "select issues",
-          "prompt": "11c22b7d0f394155ab59b19909a3e4095290f35f8fb9ea1fc2a7f34c9286c3d3",
-          "options": "bb72834dbf551b81c908425dbe3098360dc2c9fddcde135c195faba494e7e1ea"
+          "prompt": "d9e1fd165faf50aba35f83f512c2213cda6b5afaeff3d4653da304f7ea1905ba",
+          "options": "345b553202fa3f36a63f2a6653e3cc6d08a3dcf54574fd7e54cfcf3f26e3ed46"
         },
         {
           "label": "claim #1",
@@ -350,7 +350,7 @@
         {
           "label": "branch #1",
           "prompt": "a5d194eb8d22a6d74b823aea909d0da49503ef4e2ca17041a3e62a46a8826be2",
-          "options": "e8bbf6df21c6d664f3198900ba7b253ba8bf270da20003916dd7fdbfa22a4bfa"
+          "options": "f37a9285adb58fc907c3b8af0f85db078b3354845ddbc8a95c908fa2bf8f34fe"
         },
         {
           "label": "implement #1",
@@ -379,7 +379,7 @@
         },
         {
           "label": "ship #1",
-          "prompt": "1b18471c3921920a2a675b327b67a3781d2cb1d4044e1a56a0b979f4cce09d7d",
+          "prompt": "0c9a174b9d4647dd01330ed58d49bcd05ac4d0642b1ca335b0ea5cb1517c84c2",
           "options": "90c7bc38b39344a8c598d9bc72c6a253819bff0602f5bdd5fad436e412e8840e"
         },
         {
@@ -390,7 +390,7 @@
         {
           "label": "branch #2",
           "prompt": "6fc3a8ed201e6e93ddb4d3bbed72a5d283e2d2917edc982ece7eeb9f175c7801",
-          "options": "c1aff161b9f703b04d60a295bc6342e0b3094b233147d2e40e78fe87592c7d6c"
+          "options": "bb3da20b17e2d8cfca2b66251399c1ea32928616aa396f0bd50dd1868e995e14"
         },
         {
           "label": "implement #2",
@@ -419,7 +419,7 @@
         },
         {
           "label": "ship #2",
-          "prompt": "59c28f32004cc1ca29415f1c4ac6f09a8326251837301c3e870ecce2fc6cad07",
+          "prompt": "08a5c6dc90e0c13884e85cc58d9ea91deb8f81d30e3884d1c468737630cddf16",
           "options": "3f59efbfe2b749f8bfb0f0b55e04b0f1fbd0bba2fcc9a9024f5ec8ff4c5dd032"
         }
       ],

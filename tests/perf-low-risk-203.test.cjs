@@ -161,12 +161,12 @@ test('S1 full low- and high-risk runs use explicit stage models', async () => {
   assert.deepEqual(mismatches, []);
 });
 
-test('S2a the commit payload expands redRun with shell-quoted QA paths', async () => {
+test('S2a the commit payload passes redRun and QA paths to the runner', async () => {
   const qaFiles = ['tests/test_a.py', 'tests/b c.py'];
   const config = { checks: [{ name: 'test', run: 'make test', redRun: 'make db-reset && uv run pytest -q {files}' }] };
   const payload = commitPayload(await runIssue({ qaFiles, config }));
   assert.deepEqual(payload.qaFiles, qaFiles);
-  assert.equal(payload.testCommand, "make db-reset && uv run pytest -q tests/test_a.py 'tests/b c.py'");
+  assert.equal(payload.testCommand, config.checks[0].redRun);
 });
 
 function tempRepo(t, config) {
