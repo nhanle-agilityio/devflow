@@ -4,6 +4,64 @@ All notable changes to devflow. Format follows [Keep a Changelog](https://keepac
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-01
+
+Unattended runs stop stalling: the merge gate merges eligible `risk:low` PRs again, review verdicts always arrive and match the current head and base, and stranded issues, lanes and locks recover on their own. Includes the unreleased 3.6.0 fixes.
+
+### Fixed
+- The merge gate reads check runs and commit statuses with the workflow's own `GITHUB_TOKEN`. A fine-grained `DEVFLOW_GATE_TOKEN` without Checks access no longer stops every merge with "Resource not accessible by personal access token". (#207)
+- After a merge into a `baseBranch` that is not the repository's default branch, the gate closes the issues the PR closes and readies their dependents in the same pass. (#207)
+- The merge gate:
+  - re-reads the PR, linked issues and checks before every update and merge;
+  - defers claimed PRs;
+  - checks the full queue every 15 minutes;
+  - releases only the conflict holds it recorded;
+  - refreshes retargeted children before judging risk;
+  - waits for every integrated parent to land.
+  
+  Branch cleanup deletes a merged branch only while it still points at the merged commit. (#209)
+- Review verdicts are bound to the PR, its head and its target base. A retarget triggers a fresh review, and a pass carries forward only across a verified clean base merge. A failed or missing verdict is retried once in the workflow, and Sync can request one more run on the exact PR snapshot. (#210)
+- On split branches, `/devflow:init` and `--upgrade` prepare each branch's changes and open the PRs in merge order. Doctor checks the deployed refs, review deployment and issue-history access. `DEVFLOW_GATE_TOKEN` requires Issues read/write even with auto-ready off. (#210, #211)
+- Sync updates PRs held for risk or decision review and clears verified conflict holds. It defers branch writes while a linked issue is claimed. (#211)
+- Autopilot:
+  - recovers issues after unmerged PR closures;
+  - scopes orphan recovery to its epic;
+  - reuses idle worktrees by branch;
+  - checks reopen history before closing an issue.
+  
+  Isolated retries reserve their worktree before setup. (#211)
+- The next-task engine:
+  - reruns checks in order after a fix, and sends ordinary failures to Fix with their output;
+  - preserves interrupted devflow merge resolutions;
+  - requires verified same-repository parents and carries their risk;
+  - confirms the claim and the resumed PR before publishing;
+  - ships evidence only for the checked commit. (#212)
+- The merge gate reads only standalone `Depends on #n` lines outside HTML comments, previews child retargets in dry runs, and clears the stack label after a verified parent landing. (#217)
+- Autopilot:
+  - refreshes epic membership before planning and Finish;
+  - counts lane sessions, not issues, for capacity, and reserves the last slot across epics;
+  - runs ready dependency chains in one lane;
+  - routes queued requests to Sync or a linked follow-up;
+  - wakes promptly after fast lane completions, and rearms after transient preflight failures. (#217)
+- Lanes:
+  - pin the parent commit for Scan and Review;
+  - resume their verified saved branch after an issue rename;
+  - run the red check from the QA commit, and run `worktree.setup` on each effective checkout;
+  - hold an issue only for an implementing PR. (#217)
+
+### Changed
+- Checks, the red check, Verify and Autopilot use renewable, token-owned lock leases. An ownerless lock left by an older version is reclaimed after 30 minutes. (#217)
+- The next-task engine moves its weakened-checks scan into `bin/devflow-scan` and drops from 199,744 to 184,436 characters. (#217)
+- `worktree.setup` commands must be repeatable: they now run on each effective checkout after branch selection and integration, not once per fresh worktree. (#217)
+
+### Upgrade
+1. Update the plugin to 3.7.0.
+2. Run `/devflow:init --upgrade`. It refreshes the merge gate and review workflows, the schema, and the unattended permissions. Reusable installs pin callers to `v3.7.0`, and split-branch projects get one PR per branch, in merge order.
+3. Run `/devflow:doctor --fix`.
+4. Make sure `DEVFLOW_GATE_TOKEN` has Contents, Pull requests and Issues read/write. It needs no Checks or Commit statuses permission.
+5. Make `worktree.setup` commands safe to run more than once.
+6. Restart any running `/devflow:autopilot` loop.
+
 ## [3.5.0] - 2026-11-27
 
 Fixes a 3.4.0 regression that retreated successful stages, and makes low-risk runs faster.

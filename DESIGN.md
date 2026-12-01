@@ -1,6 +1,6 @@
 # devflow — design
 
-A Claude Code plugin (3.5.0; `version` in `plugin.json` and `marketplace.json`, history in `CHANGELOG.md`) with eleven project-agnostic commands, plus `/devflow:init` (and `init --upgrade`) for setup:
+A Claude Code plugin (3.7.0; `version` in `plugin.json` and `marketplace.json`, history in `CHANGELOG.md`) with eleven project-agnostic commands, plus `/devflow:init` (and `init --upgrade`) for setup:
 
 1. **`/devflow:spec`** — idea → analyse → grill-me → QA matrix → epic issue + one sub-issue per task (risk per task; the human sets readiness or approves the epic). With `--file`: spec PR (risk per task) → Gate 1 (human merges; this approves the risk levels) → GitHub issues labelled ready and `risk:low|high`.
 2. **`/devflow:next-task`** — pick up to N ready issues → claim → branch → plan on the issue → implement (QA and dev agents in parallel when the plan allows it, else test first) → checks → verify → review → open PR labelled with its risk, stacked on a parent PR when needed. Runs in the user's checkout, or in its own worktree with `--isolated`; `--chain` runs a lane.
@@ -139,7 +139,7 @@ Skills reference bundled files with `${CLAUDE_SKILL_DIR}/templates/...` or `${CL
   "worktree": { "dir": ".claude/worktrees", "setup": [] },  // isolated runs: dir holds the worktrees (keep it in .gitignore); setup commands run on each effective checkout after branch selection and integration
   "dispatch": { "maxLanes": 3, "ignoreHotspots": ["README.md", "CHANGELOG.md"] },  // /devflow:dispatch; optional pluginDir is passed as --plugin-dir to background sessions; ignoreHotspots (paths or * / ** globs) do not join lanes; the fragment directory never needs a lane, so list `<fragmentsDir>/**` there when `changelog.fragmentsDir` is set
   "changelog": { "fragmentsDir": "changelog.d", "file": "CHANGELOG.md" },  // optional; fragmentsDir has no default (unset = off, devflow-changelog exits 2); file defaults to CHANGELOG.md
-  "devflowVersion": "3.5.0",                     // plugin version the templates came from (init writes it, init --upgrade updates it)
+  "devflowVersion": "3.7.0",                     // plugin version the templates came from (init writes it, init --upgrade updates it)
   "notify": { "push": true, "onDone": true, "onBlocked": true, "onHighRisk": true },  // push notification at the end of a next-task run
   "release": { "tagPrefix": "v", "draft": true, "deploy": "", "notesFrom": "prs" },   // /devflow:release
   "accept": { "model": "sonnet", "labels": ["type:gap"] },  // /devflow:accept; labels go on the gap issues
@@ -172,7 +172,7 @@ The config is written with `devflowVersion` = the installed plugin version. The 
 
 **`/devflow:init --upgrade`.** Resolve the actual default branch independently of the configured base. Compare installed workflows, the copy-mode script and any required bootstrap on the remote default branch. Read the full config and compare the schema on the remote base. Compare reusable callers with the template at the new tag. Preserve the install mode and CI trigger list unless the owner chooses to change them. Show a diff and obtain approval for each drifted file. From each remote ref, create a topic branch for its accepted changes, validate the full config against the new schema and open a `devflow` + `risk:high` PR against that ref. On split branches, open the project config PR first and have the owner land it first. Matching refs use one PR. Include the regenerated `.claude/settings.json` allow-list diff for background review retries in the project config change set. Deploy the identical review workflow to both refs as in fresh init. A failed PR creation gets a compare link for that target. After the update, restart running Autopilot loops.
 
-For 3.6.0, upgrade reusable callers to `v3.6.0` once the tag exists and refresh the copied review workflow and gate script in copy mode. Remind the owner about App installation on the target repository and the OAuth secret. Once the upgrade is deployed, reopen open PRs with a legacy verdict (close and reopen) or push a new commit to each PR branch. Doctor can then verify App setup from a completed review.
+For 3.7.0, upgrade reusable callers to `v3.7.0` once the tag exists and refresh the copied review workflow and gate script in copy mode. Remind the owner about App installation on the target repository and the OAuth secret. Once the upgrade is deployed, reopen open PRs with a legacy verdict (close and reopen) or push a new commit to each PR branch. Doctor can then verify App setup from a completed review.
 
 ## `/devflow:spec <idea or path to a brief> [--file]`
 
