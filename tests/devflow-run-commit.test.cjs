@@ -175,12 +175,16 @@ test('M4.1 acquires and releases the shared verify lock', (t) => {
   const acquired = r.lock('acquire');
   assertSuccess(acquired);
   assert.equal(acquired.acquired, true);
-  assert.ok(fs.statSync(r.lockDir).isDirectory());
+  assert.match(acquired.token, /^[a-f0-9-]{36}$/);
+  const ref = 'refs/devflow/locks/verify';
+  assert.equal(JSON.parse(r.git('cat-file', 'blob', ref)).token, acquired.token);
 
   const sibling = path.join(path.dirname(r.lockDir), 'devflow-other.lock');
   fs.mkdirSync(sibling);
-  assertSuccess(r.lock('release'));
-  assert.equal(fs.existsSync(r.lockDir), false);
+  const released = r.lock('release', '--token', acquired.token);
+  assertSuccess(released);
+  assert.equal(released.released, true);
+  assert.equal(r.git('for-each-ref', '--format=%(refname)', ref), '');
   assert.ok(fs.statSync(sibling).isDirectory());
 });
 
@@ -197,14 +201,15 @@ test('M4.2 reports a fresh lock as busy from another worktree', (t) => {
   assert.ok(fs.statSync(r.lockDir).isDirectory());
 });
 
-test('M4.3 replaces a verify lock older than 30 minutes', (t) => {
+test('M4.3 preserves a legacy Verify lock whose owner cannot be determined', (t) => {
   const r = repo(t);
   fs.mkdirSync(r.lockDir);
-  const stale = new Date(Date.now() - 31 * 60 * 1000);
-  fs.utimesSync(r.lockDir, stale, stale);
+  const recent = new Date(Date.now() - 29 * 60 * 1000);
+  fs.utimesSync(r.lockDir, recent, recent);
 
-  const result = r.lock('acquire');
+  const result = r.lock('acquire', '--wait', '0');
   assertSuccess(result);
-  assert.equal(result.acquired, true);
-  assert.ok(fs.statSync(r.lockDir).mtimeMs > stale.getTime());
+  assert.equal(result.acquired, false);
+  // ext4 can report the set time with a sub-millisecond offset, so compare whole milliseconds.
+  assert.equal(Math.round(fs.statSync(r.lockDir).mtimeMs), recent.getTime());
 });

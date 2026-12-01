@@ -2,24 +2,244 @@
 'use strict';
 // devflow-scan: the deterministic weakened-checks scan of the Review stage, run in the checkout.
 // Usage: devflow-scan <parentRef> [config path, default .claude/devflow.json]
-// Runs `git diff --unified=0 <parentRef>...HEAD`, scans it with the engine's pure helpers (parseDiff,
-// scanWeakenedChecks, checkConfigGlobs from workflows/next-task-engine.js, loaded through its exports hook)
-// and prints one JSON object: {"scanned": true, "hits": [{file, line, kind, text}]}
+// Scans `git diff --unified=0 <parentRef>...HEAD` and prints one JSON object:
+// {"scanned": true, "hits": [{file, line, kind, text}]}
 // (plus "ignored": [paths] when files matched scan.ignore of the config, which the scan skipped). On any failure it prints
 // {"scanned": false, "hits": [], "error": "..."} and exits 1. Node, no dependencies.
 
 const fs = require('fs');
-const path = require('path');
 const { execFileSync } = require('child_process');
 
-const ENGINE = path.join(__dirname, '..', 'workflows', 'next-task-engine.js');
+// Keep this matcher in sync with the Workflow and merge gate.
+// Glob to anchored RegExp: ** crosses "/", * and ? do not. "**/" also matches zero directories.
+function globToRegExp(glob) {
+  let re = ''
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i]
+    if (c === '*') {
+      if (glob[i + 1] === '*') {
+        if (glob[i + 2] === '/') {
+          re += '(?:.*/)?'
+          i += 2
+        } else {
+          re += '.*'
+          i += 1
+        }
+      } else {
+        re += '[^/]*'
+      }
+    } else if (c === '?') {
+      re += '[^/]'
+    } else {
+      re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  return new RegExp(`^${re}$`)
+}
 
-// The engine is a workflow script (top-level return, `export const meta`); with args.exports it returns its helpers.
-async function helpers() {
-  const src = fs.readFileSync(ENGINE, 'utf8').replace(/^export /m, '');
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const noop = () => {};
-  return new AsyncFunction('args', 'agent', 'phase', 'log', 'parallel', src)({ exports: true }, noop, noop, noop, noop);
+// Unified diff (any context size) -> [{file, deleted, added: [{line, text}], removed: [{line, text}]}].
+// "--- " / "+++ " are file headers only between "diff --git" and the file's first "@@"; inside a hunk they are
+// removed / added content (a removed SQL comment "-- x" is the line "--- x").
+function parseDiff(text) {
+  const files = []
+  let cur = null
+  let oldLine = 0
+  let newLine = 0
+  let inHeader = false
+  for (const raw of String(text || '').split('\n')) {
+    const line = raw.replace(/\r$/, '')
+    if (line.startsWith('diff --git ')) {
+      const m = / b\/(.+)$/.exec(line)
+      cur = { file: m ? m[1] : '', deleted: false, added: [], removed: [] }
+      files.push(cur)
+      inHeader = true
+      continue
+    }
+    if (!cur) continue
+    if (inHeader && line.startsWith('deleted file mode')) {
+      cur.deleted = true
+      continue
+    }
+    if (inHeader && line.startsWith('+++ ')) {
+      const m = /^\+\+\+ b\/(.+)$/.exec(line)
+      if (m) cur.file = m[1]
+      continue
+    }
+    if (inHeader && line.startsWith('--- ')) {
+      const m = /^--- a\/(.+)$/.exec(line)
+      if (m && !cur.file) cur.file = m[1]
+      continue
+    }
+    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
+    if (h) {
+      inHeader = false
+      oldLine = Number(h[1])
+      newLine = Number(h[2])
+      continue
+    }
+    if (inHeader) continue
+    if (line.startsWith('+')) cur.added.push({ line: newLine++, text: line.slice(1) })
+    else if (line.startsWith('-')) cur.removed.push({ line: oldLine++, text: line.slice(1) })
+    else if (line.startsWith(' ')) {
+      oldLine++
+      newLine++
+    }
+  }
+  return files
+}
+
+// Files that configure the project's checks: linters, type checkers, test runners, CI, devflow itself,
+// and any script path named in a check command. Globs, matched with globToRegExp.
+function checkConfigGlobs(checks) {
+  const globs = [
+    '.claude/devflow.json',
+    '**/pyproject.toml',
+    '**/setup.cfg',
+    '**/tox.ini',
+    '**/.flake8',
+    '**/ruff.toml',
+    '**/.ruff.toml',
+    '**/mypy.ini',
+    '**/.mypy.ini',
+    '**/pytest.ini',
+    '**/.coveragerc',
+    '**/.eslintrc*',
+    '**/eslint.config.*',
+    '**/.prettierrc*',
+    '**/tsconfig*.json',
+    '**/jest.config.*',
+    '**/vitest.config.*',
+    '**/playwright.config.*',
+    '**/.golangci.y*ml',
+    '.pre-commit-config.yaml',
+    '.github/workflows/*',
+    '.github/scripts/**',
+    '.github/actions/**',
+  ]
+  for (const c of Array.isArray(checks) ? checks : []) {
+    const words = String((c && c.run) || '').split(/\s+/).filter(Boolean)
+    // Simple commands of the check: split at && || ; |
+    const starts = String((c && c.run) || '')
+      .split(/&&|\|\||;|\|/)
+      .map((part) => part.trim().split(/\s+/)[0] || '')
+    if (starts.some((w) => w === 'make')) globs.push('Makefile', '**/Makefile')
+    for (const w of words) {
+      // A script path in the command (scripts/lint.sh, ./bin/check): a word with a slash and no flag or URL.
+      if (/^(\.\/)?[\w.-]+(\/[\w.-]+)+$/.test(w) && !/^(\.\/)?(\.venv|venv|node_modules)\//.test(w)) {
+        globs.push(w.replace(/^\.\//, ''))
+      }
+    }
+  }
+  return Array.from(new Set(globs))
+}
+
+// hits: [{file, line, kind, text}]. diffText is `git diff` output; configGlobs from checkConfigGlobs.
+// ignoreGlobs (optional, scan.ignore): files matching one are skipped entirely, except .claude/devflow.json.
+function scanWeakenedChecks(diffText, configGlobs, ignoreGlobs) {
+  const isTestFile = (f) =>
+    /(^|\/)(tests?|__tests__|spec|specs)\//.test(f) ||
+    /(^|\/)(test_[^/]*\.py|[^/]*_test\.(py|go|rs)|[^/]*\.(test|spec)\.[cm]?[jt]sx?|[^/]*Tests?\.(java|kt)|[^/]*_spec\.rb)$/.test(f) ||
+    /(^|\/)src\/test\//.test(f)
+  const isFixtureFile = (f) => /(^|\/)(fixtures?|__snapshots__|__fixtures__|testdata)\//.test(f) || /\.snap$/.test(f)
+  const COMMENT_ONLY = /^\s*(#|\/\/|\/\*|\*|--\s)/
+  const isProse = (f) => /\.(md|mdx|txt|rst|adoc)$/i.test(f) || /(^|\/)docs\//.test(f)
+  const stringsOrComments = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\/\*.*?(?:\*\/|$)|\/\/.*|#.*/g
+  const ADDED = [
+    { kind: 'noqa', re: /#\s*noqa\b/i },
+    { kind: 'type: ignore', re: /#\s*type:\s*ignore\b/ },
+    { kind: 'pyright/pylint disable', re: /#\s*(pyright:\s*ignore|pylint:\s*disable)\b/ },
+    { kind: 'skipped test', re: /@?pytest\.mark\.(skip|skipif|xfail)\b|@unittest\.(skip|skipIf|skipUnless|expectedFailure)\b|\bpytest\.(skip|xfail)\(/ },
+    { kind: 'skipped or focused test', re: /\b(it|test|describe|context|suite)\.(skip|only|todo)\b|\b(xit|xdescribe|xtest|fit|fdescribe)\(/ },
+    { kind: 'eslint-disable', re: /eslint-disable/ },
+    { kind: 'ts-ignore', re: /@ts-(ignore|nocheck|expect-error)\b/ },
+    { kind: 'empty except', re: /^\s*except\b[^:]*:\s*(pass|\.\.\.)\s*(#.*)?$/ },
+    { kind: 'collection ignored', re: /\bcollect_ignore(_glob)?\b|\bpytest_ignore_collect\b/ },
+    { kind: 'nolint', re: /\/\/\s*nolint\b/ },
+    { kind: 'rubocop:disable', re: /#\s*rubocop:disable\b/ },
+    { kind: 'skipped test', re: /@(Disabled|Ignore)\b|#\[ignore\b/ },
+    { kind: 'empty catch', re: /\bcatch\s*(\([^)]*\))?\s*\{\s*\}/ },
+  ]
+  const GO_SKIP = /\b\w+\.Skip(f|Now)?\(/
+  const HOLLOW = /^\s*assert\s+(True|1)\s*(,.*)?(#.*)?$|expect\(true\)\.(toBe\(true\)|toBeTruthy\(\))|\bassert(\.ok)?\(true\)/
+  const PKG_SCRIPT_KEY = /^(pre|post)?(test|lint|check|typecheck|type-check|tsc|format|build|ci|e2e|verify)([:._-][\w:.-]*)?$/
+  const PKG_DEP_VALUE = /^([\^~<>=v]*\d|\*$|latest$|next$|workspace:|npm:|file:|link:|git[+:]|git$|github:|gitlab:|bitbucket:|https?:)/
+  const PKG_TOOL_OPEN = /^\s*"(jest|eslintConfig|prettier|mocha|vitest|ava|nyc|c8|lint-staged|husky|scripts)"\s*:\s*\{/
+  const isPkgCheckLine = (text) => {
+    if (PKG_TOOL_OPEN.test(text)) return true
+    const m = /^\s*"([^"]+)"\s*:\s*(.*?),?\s*$/.exec(text)
+    return !!m && PKG_SCRIPT_KEY.test(m[1]) && !PKG_DEP_VALUE.test(m[2].replace(/^"|"$/g, ''))
+  }
+  const TEST_DEF = /^\s*(async\s+)?def\s+test\w*\s*\(|^\s*(it|test)\s*\(|^\s*func\s+Test\w+\s*\(/
+  const ASSERT = /\bassert\b|\bself\.assert\w+\(|\bexpect\s*\(|\bassert\w*\s*\(|\bt\.(Error|Fatal)f?\(/
+  const configRes = (Array.isArray(configGlobs) ? configGlobs : []).map(globToRegExp)
+  const ignoreRes = (Array.isArray(ignoreGlobs) ? ignoreGlobs : []).filter((g) => typeof g === 'string').map(globToRegExp)
+  const hits = []
+  for (const f of parseDiff(diffText)) {
+    if (!f.file) continue
+    if (f.file !== '.claude/devflow.json' && ignoreRes.some((re) => re.test(f.file))) continue
+    const testFile = isTestFile(f.file)
+    const testOrFixture = testFile || isFixtureFile(f.file)
+    // A deleted fixture file is one changed-existing-test hit; a deleted test file is the critical hit below.
+    if (f.deleted && testOrFixture && !testFile) {
+      hits.push({ file: f.file, line: 1, kind: 'changed-existing-test', text: f.file })
+    }
+    if (f.deleted && testFile) {
+      hits.push({ file: f.file, line: 0, kind: 'deleted test file', text: '' })
+      continue
+    }
+    if (configRes.some((re) => re.test(f.file)) && (f.added.length || f.removed.length || f.deleted)) {
+      const first = f.added[0] || f.removed[0] || { line: 0, text: '' }
+      hits.push({ file: f.file, line: first.line, kind: 'check configuration changed', text: first.text.trim() })
+    }
+    if (/(^|\/)package\.json$/.test(f.file) && !configRes.some((re) => re.test(f.file))) {
+      const first = f.added.find((l) => isPkgCheckLine(l.text)) || f.removed.find((l) => isPkgCheckLine(l.text))
+      if (first) hits.push({ file: f.file, line: first.line, kind: 'check configuration changed', text: first.text.trim() })
+    }
+    for (let i = 0; i < f.added.length && !isProse(f.file); i++) {
+      const a = f.added[i]
+      const checkText = testFile ? a.text : a.text.replace(stringsOrComments, (match, literal) => literal ? '""' : match)
+      for (const p of ADDED) {
+        if (p.re.test(checkText)) hits.push({ file: f.file, line: a.line, kind: p.kind, text: a.text.trim() })
+      }
+      if (/_test\.go$/.test(f.file) && GO_SKIP.test(a.text)) hits.push({ file: f.file, line: a.line, kind: 'skipped test', text: a.text.trim() })
+      if (testFile && HOLLOW.test(a.text)) hits.push({ file: f.file, line: a.line, kind: 'hollow assertion', text: a.text.trim() })
+      // "except ...:" with "pass" on the next added line
+      const next = f.added[i + 1]
+      if (/^\s*except\b[^:]*:\s*(#.*)?$/.test(checkText) && next && next.line === a.line + 1 && /^\s*(pass|\.\.\.)\s*(#.*)?$/.test(next.text)) {
+        hits.push({ file: f.file, line: a.line, kind: 'empty except', text: `${a.text.trim()} ${next.text.trim()}` })
+      }
+    }
+    if (testFile) {
+      const count = (lines, re) => lines.filter((l) => re.test(l.text)).length
+      const lostTests = count(f.removed, TEST_DEF) - count(f.added, TEST_DEF)
+      if (lostTests > 0) {
+        const first = f.removed.find((l) => TEST_DEF.test(l.text))
+        hits.push({ file: f.file, line: first.line, kind: `removed ${lostTests} test(s)`, text: first.text.trim() })
+      }
+      const lostAsserts = count(f.removed, ASSERT) - count(f.added, ASSERT)
+      if (lostAsserts > 0) {
+        const first = f.removed.find((l) => ASSERT.test(l.text))
+        hits.push({ file: f.file, line: first.line, kind: `removed ${lostAsserts} assertion(s)`, text: first.text.trim() })
+      }
+    }
+    // A changed or deleted line that existed before the branch, in a test or fixture file (QA files included).
+    // Blank lines, comment-only lines and lines that come back unchanged apart from whitespace are not changes.
+    if (testOrFixture && !f.deleted) {
+      const squash = (t) => t.replace(/\s+/g, '')
+      const kept = new Map()
+      for (const a of f.added) kept.set(squash(a.text), (kept.get(squash(a.text)) || 0) + 1)
+      for (const r of f.removed) {
+        const key = squash(r.text)
+        if (!key || COMMENT_ONLY.test(r.text)) continue
+        if (kept.get(key) > 0) {
+          kept.set(key, kept.get(key) - 1)
+          continue
+        }
+        hits.push({ file: f.file, line: r.line, kind: 'changed-existing-test', text: r.text.trim() })
+      }
+    }
+  }
+  return hits
 }
 
 function readChecks(configPath) {
@@ -53,12 +273,11 @@ async function main(argv) {
   } catch (e) {
     throw new Error(`git diff failed: ${String((e.stderr || e.message || '')).trim().split('\n')[0]}`);
   }
-  const h = await helpers();
   const ignore = readIgnore(configPath);
-  const out = { scanned: true, hits: h.scanWeakenedChecks(diff, h.checkConfigGlobs(readChecks(configPath)), ignore) };
+  const out = { scanned: true, hits: scanWeakenedChecks(diff, checkConfigGlobs(readChecks(configPath)), ignore) };
   // .claude/devflow.json is never ignored (same rule as in scanWeakenedChecks).
-  const res = ignore.map(h.globToRegExp);
-  const ignored = h.parseDiff(diff).map((f) => f.file).filter((f) => f && f !== '.claude/devflow.json' && res.some((re) => re.test(f)));
+  const res = ignore.map(globToRegExp);
+  const ignored = parseDiff(diff).map((f) => f.file).filter((f) => f && f !== '.claude/devflow.json' && res.some((re) => re.test(f)));
   if (ignored.length) out.ignored = Array.from(new Set(ignored));
   return out;
 }
@@ -72,5 +291,5 @@ if (require.main === module) {
     },
   );
 } else {
-  module.exports = { main, helpers };
+  module.exports = { main, parseDiff, checkConfigGlobs, scanWeakenedChecks, globToRegExp };
 }

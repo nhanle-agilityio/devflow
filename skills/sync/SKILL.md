@@ -18,13 +18,20 @@ A run is unattended when `$ARGUMENTS` contains `--unattended` (use it in loops: 
 
 - **Ask nothing.** Where a step would ask the user (a thread that needs a product decision in step 4), leave that thread unresolved, do not reply on its behalf, and list the PR in the final table as "needs a human".
 - **No targets, no work.** If step 0 finds no target PRs, stop at once with one line ("nothing to sync") and do not create the worktree.
-- **Fresh worktree.** Work in a fresh worktree, never in the user's checkout: `git worktree add --detach <worktree.dir>/sync-<timestamp> <remote>/<baseBranch>` (`worktree.dir` default `.claude/worktrees`), then run each `worktree.setup` command in it, in order. Do every checkout, merge, commit and push (steps 3 and 4) inside it. The clean-tree requirement of step 0 applies to the worktree, and the user's checkout and its starting branch are never changed. ALWAYS remove the worktree at the end (`git worktree remove --force <path>`), also when a step failed.
+- **Fresh worktree.** Use an absolute path under `worktree.dir` (default `.claude/worktrees`) named `sync-pr-<pr>` for each PR. Run `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" worktree reserve --path <path>` before creating it with `git worktree add --detach <path> <remote>/<baseBranch>`. If the path exists, use `worktree reserve --path <path> --resume` and verify it is a registered worktree of this repository with the same PR branch and `HEAD` at the verified PR head. If `MERGE_HEAD` exists, verify it matches the fetched commit of the PR's current base and there are no unmerged index entries. Resume that staged merge at step 3.3 before any checkout, retarget or update. With no merge in progress, require a clean tree before resuming and rerun setup on that checkout. If ownership or checkout evidence is missing or changed, defer and report the path. Do every checkout, merge, commit and push in the reserved worktree. Remove it at the end and release the reservation, except when retaining it after setup failure or when ownership or checkout evidence could not be verified.
+- **Prepare the checkout.** Run `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" worktree setup` after checking out the PR branch and integrating its base, before checks or work that uses the setup output. Prepare again after a branch switch or integration that changes the checkout. If setup fails, keep the worktree and its reservation, defer this PR, and report the path, failing command and output.
 - **Round limit.** The limit of step 5 stays as is; it is the safety stop for unattended runs.
 - **Short output.** End with the same summary table, kept short so a loop's output stays readable.
 
 ## Head writes
 
 In interactive and unattended runs, apply this head-write check immediately before every head write. Refresh the PR and freshly read all issues the PR closes, including those named by closing keywords in the current PR body. Verify the PR is still open on the head and base used to prepare the write. Resolve issue references to their repositories and use the configured `labels.inProgress`. If any issue has that label, defer the write and report each owning issue number. If any read failed or was incomplete, defer the write and retry on a later pass. Recheck after local checks and before every retry. A later pass can proceed once the claim clears. Report a deferred write without posting a reply that says an unpushed fix landed.
+
+## Autopilot requests
+
+When Autopilot supplies a saved trusted request and its comment ID, use unattended mode for the specified same-repository implementing PR. Handle the request after identifying the target in step 0. Use the current PR and linked issue to confirm the request still applies. Apply the head-write check before starting the change. Check out the existing PR branch in the Sync worktree and run worktree setup before applying the request. Make one commit directly on the prepared PR head. Run all configured checks and repeat the head-write check immediately before the push. Require a passing result from every check and confirm that the PR is still open on the prepared head SHA and base. For the push use `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" push --branch <branch> --remote <remote> --expected-remote-head <head> --retry-commit <commit>`, with the verified remote head and the checked request commit. This allows only a fast-forward of the existing ref. On `pushed: false`, re-read the individual PR and reconcile the commit before reporting the outcome. Return a verified merge or closed-without-merge result for Autopilot to reconcile as a follow-up. If the PR is open, defer and retry from fresh evidence. Defer a conflicted branch, changed or unreadable evidence, active claims and decisions that need a human. The review-thread round limit in step 5 applies to the ordinary Sync pass.
+
+Include the commit trailer `Devflow-Autopilot-Request: <id>` on the commit that completes the request. Read the paginated commits on the PR before applying or retrying a request and reuse a verified pushed commit with that trailer as its outcome. Return the PR and commit SHA to Autopilot after confirming the push on the PR head. If the PR merged, return the verified applied outcome if present. Otherwise return the verified merge to Autopilot so it can reconcile or create the linked follow-up. An incomplete read or ambiguous write is a deferral.
 
 ## 0. Targets
 
@@ -36,7 +43,11 @@ Repeat steps 1 to 5 for each PR, one at a time, parents before children. Always 
 
 ## 1. Retarget
 
-If the PR is stacked (its base is not `baseBranch`) and the PR for its base branch is merged, or the base branch no longer exists on the remote: change the PR's base to `baseBranch` with the MCP `update_pull_request` tool. Remove `labels.stacked` from the PR. Continue with the new base.
+If the PR targets another branch and the PR for that branch is merged or the branch no longer exists on the configured remote, change the PR's base to `baseBranch` with the MCP `update_pull_request` tool. Continue with the new base.
+
+Reconcile the stack label even if the PR already targets `baseBranch` because GitHub or a previous run moved it. Read the current PR with `pull_request_read` method `get` and proceed when it is open, targets `baseBranch`, and has `labels.stacked`. Find the direct parent in the generated `Stacked on #<pr> (<branch>)` line. If Sync just retargeted a PR without a stack record, use the PR for its former base. For an integrated stack, read every recorded parent, including implicit lane parents.
+
+Verify each parent with `pull_request_read` method `get`. Require a non-null `merged_at` and a target of `baseBranch` in the configured repository. For a direct stack, confirm the parent's head matches the recorded branch or the former base. Once the landing is verified for every parent, remove only `labels.stacked` from the child. Preserve `labels.stacked` if any parent is still open or its landing cannot be verified, including when the stack record is incomplete or unreadable.
 
 ## 1b. Reconcile gate conflict holds
 
@@ -58,7 +69,7 @@ Skip when the PR has no conflicts. Otherwise:
 
 1. `git fetch <remote>`, check out the PR branch, `git merge <remote>/<base>`. Never rebase.
 2. Resolve each conflict using the linked issue (`Closes #<n>`) and the spec it links to decide the intent of both sides; keep both behaviours when they do not exclude each other. Stage files by name.
-3. Run every command in `checks`; all must pass.
+3. In an unattended worktree, run worktree setup on the resolved checkout before proceeding. If setup fails, retain the staged resolution and the worktree reservation. Report the path and failing command with its output, and defer this PR. Run every command in `checks`; all must pass.
 4. Commit the merge (`merge(<scope>): sync with <base>`, scope from `commitScope`). Apply the head-write check, then push normally (`git push <remote> <branch>`) if it passes. Leave `labels.blocked` on the PR and linked issues until the new head is confirmed clean. Follow step 1b for the same ownership check the gate uses so the gate or Sync clears only a hold it can verify.
 5. If you cannot resolve a conflict with confidence, or the checks fail and you cannot fix them inside the conflict resolution: `git merge --abort`, add `labels.blocked` to the linked issue, comment on the issue with the conflicting files and the one question a human must answer, and move on to the next PR.
 
@@ -82,7 +93,7 @@ Keep only trusted, unresolved, actionable threads; ignore threads you already an
 
 If a thread needs a product decision, do not decide silently: ask the user. (Unattended: leave it unresolved and list it as "needs a human".)
 
-Apply fixes as new commits, one per logical change: `fix(<scope>): address review - <what>` (scope from `commitScope`, issue number from the PR's `Closes` line). Stage files by name. Run every command in `checks` and require all to pass. Apply the head-write check immediately before the normal push. Reply on every thread: "fixed in <sha>", the answer, or "won't fix" with the reason. A reply lets the gate treat a thread started by the PR author or the review bot as answered; a thread started by another trusted human (OWNER, MEMBER, COLLABORATOR) blocks the gate until that human resolves it, so after replying, leave it for them to resolve.
+Before applying fixes in an unattended run, check out the current PR head and prepare it if setup has not already run on that effective checkout. Apply fixes as new commits, one per logical change: `fix(<scope>): address review - <what>` (scope from `commitScope`, issue number from the PR's `Closes` line). Stage files by name. Run every command in `checks` and require all to pass. Apply the head-write check immediately before the normal push. Reply on every thread: "fixed in <sha>", the answer, or "won't fix" with the reason. A reply lets the gate treat a thread started by the PR author or the review bot as answered; a thread started by another trusted human (OWNER, MEMBER, COLLABORATOR) blocks the gate until that human resolves it, so after replying, leave it for them to resolve.
 
 Pushing new commits re-runs the automated review by itself (the pull request `synchronize` event). Do NOT post any re-review trigger comment.
 
@@ -99,7 +110,7 @@ A sync round is a run of steps 3 or 4 that changed or answered something. Count 
 - Before step 3 and step 4: if the count has reached `nextTask.maxReviewRounds` (default 2), skip conflict and thread fixes and tell the user. Read the review evidence to determine whether a retry is eligible when the PR has no conflicts.
 - After a round: post one comment on the PR that starts with `<!-- devflow-sync -->` and then a one-line summary (for example "Round 2: merged main (2 conflicts resolved), fixed 3 threads, answered 1.").
 
-Retargeting, conflict hold reconciliation, behind-branch updates and review retry commits do not count as rounds. A review retry is eligible even when the normal round limit is reached, provided the trusted review threads have no actionable findings.
+Retargeting, stack label and conflict hold reconciliation, behind-branch updates and review retry commits do not count as rounds. A review retry is eligible even when the normal round limit is reached, provided the trusted review threads have no actionable findings.
 
 ## 6. Restore and summarise
 

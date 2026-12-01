@@ -42,16 +42,17 @@ test('A1.1 the eligibility sweep readies satisfied children and explains body ho
   }
 });
 
-test('A1.2 two running children leave one free lane and cannot be dispatched again', () => {
+test('A1.2 two running sessions leave one free lane and their children cannot be dispatched again', () => {
   const children = [
     child(1, { labels: ['agent:ready', 'agent:in-progress'] }),
     child(2, { labels: ['agent:in-progress'] }),
     readyChild(3), readyChild(4), readyChild(5),
   ];
-  const result = tick(children, { maxLanes: 3 });
+  const sessions = { activeLaneIds: ['lane-1', 'lane-2'], activeIssues: [1, 2] };
+  const result = tick(children, { ...sessions, maxLanes: 3 });
   assert.deepEqual([...result.running].sort((a, b) => a - b), [1, 2]);
   assert.deepEqual(result.dispatch, [{ issues: [3] }]);
-  assert.deepEqual(tick(children, { maxLanes: 1 }).dispatch, []);
+  assert.deepEqual(tick(children, { ...sessions, maxLanes: 1 }).dispatch, []);
 });
 
 test('A1.3 a ready parent with an open PR resumes in a lane with its ready child', () => {

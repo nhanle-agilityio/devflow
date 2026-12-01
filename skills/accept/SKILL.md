@@ -45,9 +45,9 @@ Run on what actually shipped, not on the user's checkout.
 
 `verify.lock` (default true) keeps two verification runs from sharing the dev server port. When it is not `false`:
 
-1. Acquire: `mkdir "$(git rev-parse --git-common-dir)/devflow-verify.lock"`. If it fails, retry every 10 seconds, up to 10 minutes, then stop and say who holds it.
-2. A lock directory older than 30 minutes is stale: remove it and acquire again.
-3. Release it (`rmdir`) at the end of step 4 in every case, also when a step fails. Never leave the lock behind.
+1. In the acceptance worktree, run `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" lock acquire --name verify --supervise` as a background Bash task. Read its first JSON line from the task output file and keep the token. If it reports a busy lock or error, remove the worktree and report the reason.
+2. Before each criterion or test row, run `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" lock renew --name verify --token <token>`. Stop if renewal fails.
+3. After stopping the server, run `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" lock release --name verify --token <token>` at the end of step 4, including on failure.
 
 ## 4. Walk the criteria
 
@@ -55,10 +55,10 @@ Run on what actually shipped, not on the user's checkout.
 
 Otherwise, inside the worktree:
 
-1. Start `verify.devServer.run` in the background and poll `verify.devServer.url` until it answers (give up after `readyTimeoutSec`, default 60).
+1. Start the server in the background using `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" lock serve --name verify --token <token>` when locking is enabled, or `verify.devServer.run` otherwise. Poll `verify.devServer.url` until it answers (give up after `readyTimeoutSec`, default 60).
 2. Walk EVERY acceptance criterion of every merged task, plus every Test matrix row with level `http` or `e2e`. Use only the allowed `verify.modes`: `http` with curl (compare status and body to the criterion), `browser` with `verify.browserTool` (`playwright`: load the Playwright MCP tools with ToolSearch; `chrome`: Claude in Chrome tools) acting as the user and reading the page. Do not edit or commit any file.
 3. Record per criterion: `pass`, `fail` or `not checkable` (no allowed mode can observe it, or the dev server cannot start), with expected versus actual evidence (request and response, or the visible result).
-4. ALWAYS stop the dev server, make sure nothing still listens on its port, release the lock and remove the worktree (`git worktree remove --force <path>`), also when a step failed. Switch back to the starting branch if you changed it.
+4. ALWAYS stop the dev server, using `node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-run" lock stop --name verify --token <token>` when locking is enabled. Make sure nothing still listens on its port, release any acquired lock and remove the worktree (`git worktree remove --force <path>`), also when a step failed. Switch back to the starting branch if you changed it.
 
 ## 5. Gaps
 

@@ -9,14 +9,15 @@ const USAGE = `Usage: devflow-autopilot < state.json
 Reads planTick input as JSON on stdin. For example:
 {"now":"2026-11-26T10:00:00Z","children":[{"number":1,"state":"open","labels":["agent:ready"],"body":"","hotspots":[],"dependsOn":[],"lastActivity":null,"pr":null}]}
 Optional settings: external, labels, autoReady, maxLanes, ignoreHotspots, stallHours,
-maxAgentCallsPerTick, agentCallsUsed, nextTaskMaxAgentCalls, activeIssues (issues a working lane holds),
+maxAgentCallsPerTick, agentCallsUsed, nextTaskMaxAgentCalls, activeIssues (issues working or blocked lanes hold),
+activeLaneIds (full IDs of working and blocked lane sessions in the repository), membershipComplete, requests,
 unknownLanes (true when sessions cannot be read), epic and unmatchedLanes ([{issues: [{number, epic}]}]),
 orphanMinutes (default 15), recentFailures ([{issue, at}]), retryMinutes (default 30) and baseBranch.
-For each child, reopenedAt is the latest reopen timestamp (null when the full history has none).
+For each issue, reopenedAt is the latest reopen timestamp (null when the full history has none).
 Supply implementing PRs in prs (or a single pr), with mergedAt from an individual read for merged PRs.
 For review children, activeClaim and explicitHold flag holds found in the issue's comments.
 Prints ready issues, running, stalled and orphaned issues, close (issues merged into baseBranch),
-reviewReset (issues and their closed-unmerged PRs), dispatch lanes, stacked issues, waiting reasons,
+reviewReset (issues and their closed-unmerged PRs), requestActions, dispatch lanes, stacked issues, waiting reasons,
 warnings, budgetLeft and done as JSON. Exits 1 on invalid input.`;
 
 const DEFAULT_LABELS = {
@@ -101,7 +102,8 @@ function readState(input) {
   const {
     children: rawChildren, external: rawExternal = [], labels = {}, autoReady = 'off', maxLanes = 3, stallHours = 12,
     maxAgentCallsPerTick = 20, agentCallsUsed = 0, nextTaskMaxAgentCalls = 0, ignoreHotspots,
-    activeIssues = [], epic, unmatchedLanes, unknownLanes = unmatchedLanes === undefined,
+    activeIssues = [], activeLaneIds = [], epic, unmatchedLanes, unknownLanes = unmatchedLanes === undefined,
+    membershipComplete = true, requests = {},
     orphanMinutes = 15, recentFailures = [], retryMinutes = 30, baseBranch,
   } = input;
   const now = timestamp(input.now, 'now');
@@ -115,6 +117,12 @@ function readState(input) {
     throw new Error('agentCallsUsed and nextTaskMaxAgentCalls must be non-negative integers');
   if (!Number.isFinite(stallHours) || stallHours <= 0) throw new Error('stallHours must be positive');
   if (!Array.isArray(activeIssues) || !activeIssues.every(isPositiveInt)) throw new Error('activeIssues must be a list of issue numbers');
+  if (!isStringList(activeLaneIds) || activeLaneIds.some((id) => !id.trim())) throw new Error('activeLaneIds must be a list of session IDs');
+  if (typeof membershipComplete !== 'boolean') throw new Error('membershipComplete must be a boolean');
+  if (!isObject(requests) || Object.entries(requests).some(([id, request]) =>
+    !/^[1-9]\d*$/.test(id) || !isObject(request) || !isPositiveInt(request.issue)
+    || (request.pr !== undefined && !isPositiveInt(request.pr))))
+    throw new Error('requests must map comment IDs to records with an issue number');
   if (typeof unknownLanes !== 'boolean') throw new Error('unknownLanes must be a boolean');
   if (!Number.isFinite(orphanMinutes) || orphanMinutes <= 0) throw new Error('orphanMinutes must be positive');
   if (baseBranch !== undefined && typeof baseBranch !== 'string') throw new Error('baseBranch must be a string');
@@ -132,7 +140,7 @@ function readState(input) {
 
   rawChildren.forEach((issue) => validateIssue(issue, true));
   rawExternal.forEach((issue) => validateIssue(issue, false));
-  const prepare = (issue) => ({ ...issue, pr: selectPR(issue, baseBranch) });
+  const prepare = (issue) => ({ ...issue, prs: issue.prs ?? (issue.pr ? [issue.pr] : []), pr: selectPR(issue, baseBranch) });
   const children = rawChildren.map(prepare);
   const external = rawExternal.map(prepare);
   const uncertainLanes = unmatchedLanes === undefined ? false : hasUnknownLanes(unmatchedLanes, epic, children);
@@ -141,7 +149,8 @@ function readState(input) {
   return {
     children, byNumber, labels: { ...DEFAULT_LABELS, ...labels }, autoReady, maxLanes, ignoreHotspots,
     stallBefore: now - stallHours * 3600000, nextTaskMaxAgentCalls,
-    activeIssues, unknownLanes: unknownLanes || uncertainLanes,
+    activeIssues, activeLaneIds, unknownLanes: unknownLanes || uncertainLanes,
+    membershipComplete, requests,
     orphanBefore: now - orphanMinutes * 60000, failures, retryMinutes, now, baseBranch,
     budget: Math.max(0, maxAgentCallsPerTick - agentCallsUsed),
   };
@@ -234,7 +243,7 @@ function classifyChildren(state) {
     }
     const alreadyReady = issue.labels.includes(labels.ready);
     const hold = alreadyReady ? null : readinessHold(issue, state);
-    const reason = hold ?? firstDependencyHold(issue, state);
+    const reason = hold ?? (!alreadyReady || backingOff ? firstDependencyHold(issue, state) : null);
     if (reason) {
       waiting.push({ issue: issue.number, reason });
       continue;
@@ -245,14 +254,60 @@ function classifyChildren(state) {
   return { ready, running, stalled, orphaned, close, reviewReset, waiting, runnable, warnings, done: open.length === 0 };
 }
 
+function laneCandidates(runnable, state, waiting) {
+  const candidates = new Map(runnable.map((issue) => [issue.number, {
+    ...issue,
+    requiredParents: issue.dependsOn.filter((parent) => dependencyHold(state.byNumber.get(parent), state.labels.blocked)),
+  }]));
+  // Drop unavailable parents and their descendants before counting linear links.
+  let removed;
+  do {
+    removed = false;
+    for (const [number, issue] of candidates) {
+      const parent = issue.requiredParents.find((dependency) => !candidates.has(dependency));
+      if (parent === undefined) continue;
+      candidates.delete(number);
+      waiting.push({ issue: number, reason: `waits for #${parent} ${dependencyHold(state.byNumber.get(parent), state.labels.blocked)}` });
+      removed = true;
+    }
+  } while (removed);
+  waiting.sort((a, b) => a.issue - b.issue);
+  return [...candidates.values()].map(({ number, hotspots, dependsOn, requiredParents }) => ({
+    number, hotspots, requiredParents, dependsOn: dependsOn.filter((parent) => candidates.has(parent)),
+  }));
+}
+
+function planRequests(pending, state) {
+  const actions = [];
+  for (const [commentId, request] of pending) {
+    const issue = state.byNumber.get(request.issue);
+    if (!issue || (request.kind === 'answer' && issue.state === 'open')) continue;
+    const { prs } = issue;
+    const handedOff = prs.find((pr) => pr.number === request.pr);
+    const closed = issue.state === 'closed';
+    const currentMerge = closed && prs.filter((pr) => qualifiesForClose(pr, issue.reopenedAt, state.baseBranch))
+      .sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt))[0];
+    const pr = handedOff?.merged ? handedOff : currentMerge ||
+      (handedOff?.state === 'open' ? handedOff : issue.pr);
+    if (pr?.merged && pr.mergedAt && (handedOff === pr || qualifiesForClose(pr, issue.reopenedAt, state.baseBranch))) {
+      actions.push({ commentId, issue: issue.number, action: 'followUp', pr: pr.number });
+    } else if (closed) {
+      const uncertain = prs.some((candidate) => candidate.merged && (!candidate.base ||
+        candidate.base === state.baseBranch && (issue.reopenedAt === undefined || !candidate.mergedAt)));
+      if (!uncertain && !handedOff?.merged) actions.push({ commentId, issue: issue.number, action: 'followUp' });
+    } else if (pr?.state === 'open' && issue.labels.includes(state.labels.review)
+      && !issue.labels.includes(state.labels.inProgress) && !state.activeIssues.includes(issue.number)) {
+      actions.push({ commentId, issue: issue.number, action: 'sync', pr: pr.number });
+    }
+  }
+  return actions;
+}
+
 function planTick(input) {
   const state = readState(input);
   const { runnable, running, warnings, ...status } = classifyChildren(state);
-  const freeSlots = Math.max(0, state.maxLanes - running.length);
-  const numbers = new Set(runnable.map((issue) => issue.number));
-  const issues = runnable.map(({ number, hotspots, dependsOn }) => ({
-    number, hotspots, dependsOn: dependsOn.filter((parent) => numbers.has(parent)),
-  }));
+  const freeSlots = Math.max(0, state.maxLanes - new Set(state.activeLaneIds).size);
+  const issues = laneCandidates(runnable, state, status.waiting);
   const { lanes, stacked, warnings: laneWarnings } = freeSlots
     ? planLanes({ maxLanes: freeSlots, ignoreHotspots: state.ignoreHotspots, issues })
     : { lanes: [], stacked: [], warnings: [] };
@@ -260,7 +315,28 @@ function planTick(input) {
   warnings.push(...laneWarnings);
   if (dispatch.length < lanes.length) warnings.push('The remaining agent budget limits lane starts this tick.');
   if (state.nextTaskMaxAgentCalls === 0) warnings.push('nextTask.maxAgentCalls is 0 (unlimited per issue).');
-  return { ...status, running, dispatch, stacked, warnings, budgetLeft: state.budget - dispatch.length };
+  const pending = Object.entries(state.requests).filter(([, request]) => !request.outcome);
+  const done = status.done && state.membershipComplete && pending.length === 0;
+  return { ...status, done, running, dispatch, stacked, warnings,
+    requestActions: planRequests(pending, state), budgetLeft: state.budget - dispatch.length };
+}
+
+function refreshMembership(plan, { native, bodyLinked, complete }) {
+  if (!complete) return plan;
+  const children = new Map();
+  for (const { number, dependsOn } of [...native, ...bodyLinked]) {
+    children.set(number, { number, dependsOn });
+  }
+  return { ...plan, children: [...children.values()].sort((a, b) => a.number - b.number) };
+}
+
+function findRequestFollowUp(issues, commentId, login) {
+  const marker = `<!-- devflow-autopilot-request comment=${commentId} -->`;
+  const matches = issues.filter((issue) => !issue.pull_request && issue.user?.login === login
+    && issue.body?.split(/\r?\n/, 1)[0] === marker);
+  if (!matches.length) return null;
+  if (matches.length !== 1 || !matches[0].html_url) throw new Error(`uncertain follow-up for comment ${commentId}`);
+  return { kind: 'followUp', url: matches[0].html_url };
 }
 
 function parsePlan(body) {
@@ -301,7 +377,7 @@ function renderPlan(plan) {
 }
 
 if (require.main !== module) {
-  module.exports = { planTick, parsePlan, renderPlan, PLAN_MARKER };
+  module.exports = { planTick, parsePlan, renderPlan, refreshMembership, findRequestFollowUp, PLAN_MARKER };
 } else if (process.argv.slice(2).some((arg) => arg === '--help' || arg === '-h')) {
   console.log(USAGE);
 } else {

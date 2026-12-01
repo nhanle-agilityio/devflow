@@ -1,135 +1,14 @@
 'use strict';
 // Runs workflows/next-task-engine.js against stub agents: every stage returns a canned result, so the
 // engine's own decisions (stacking, claims, ownership, blocking, notes) are tested without GitHub or a model.
-const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const SRC = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'next-task-engine.js'), 'utf8').replace(/^export /m, '');
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const CFG = {
-  github: { owner: 'o', repo: 'r', remote: 'origin' },
-  baseBranch: 'main',
-  checks: [{ name: 'test', run: 'make test' }],
-  specDir: 'docs/specs',
-};
-const BASE = { config: CFG, limit: 3, startBranch: 'main', prTemplatePath: '', claimId: 'C-me', pluginRoot: '/plugin' };
-const checkHead = 'a'.repeat(40);
-const QA = { qaFiles: ['tests/test_a.py'], devFiles: ['src/x.py'] };
+const { CFG, BASE, QA, run, helpers } = require('./engine-harness.cjs');
+const scanner = require('../bin/devflow-scan');
 
-// opts: per-stage overrides, each a function of the issue number or a plain value.
-async function run(args, opts = {}) {
-  const calls = [];
-  const logs = [];
-  const pick = (v, n, x) => (typeof v === 'function' ? v(n, x) : v);
-  const checkCalls = {};
-  const agent = async (prompt, o) => {
-    const l = o.label;
-    calls.push({ l, prompt, model: o.model, agentType: o.agentType, schema: o.schema });
-    if (opts.reviewerMissing && o.agentType) throw new Error('Unknown agent type ' + o.agentType);
-    const n = Number((/#(\d+)/.exec(l) || [])[1]);
-    if (opts.onCall) await opts.onCall(l, n);
-    const result = await opts.agentResult?.(prompt, o);
-    if (result !== undefined) return result;
-    if (l === 'select issues') {
-      return {
-        issues: (args.issues || []).map((i) => ({ number: i, title: 't' + i, labels: opts.selectLabels ? opts.selectLabels(i) : opts.labels || [], body: opts.body !== undefined ? pick(opts.body, i) : 'spec docs/specs/a.md', dependsOn: [], parents: opts.parents ? pick(opts.parents, i) : [], ...(opts.resumeBranch ? { resumeBranch: pick(opts.resumeBranch, i), resumePrNumber: 100 + i } : {}) })),
-        skipped: [],
-      };
-    }
-    if (l.startsWith('claim check')) {
-      const issueLabels = opts.claimLabels !== undefined ? pick(opts.claimLabels, n) : opts.selectLabels ? opts.selectLabels(n) : opts.labels || [];
-      return {
-        issueOpen: true, issueLabels, lastBlockedAt: null, additionalCloses: [],
-        prBase: args.config.baseBranch, carriedRisk: { risk: 'low' },
-        claims: [{ commentId: 10 + n, claimId: args.claimId, createdAt: '2026-01-01T00:00:05Z' }],
-        ...(opts.resumeBranch ? { prState: 'open', prLabels: [] } : {}),
-        ...pick(opts.shipRead, n),
-      };
-    }
-    if (l.startsWith('claim')) {
-      if (pick(opts.claimProblem, n)) return { taken: false, claims: [], problem: pick(opts.claimProblem, n) };
-      if (pick(opts.taken, n)) return { taken: true, takenBy: 'agent:in-progress', claims: [] };
-      const mine = { commentId: 10 + n, claimId: args.claimId, createdAt: '2026-01-01T00:00:05Z' };
-      const other = pick(opts.lose, n) ? [{ commentId: 1, claimId: 'other-1', createdAt: '2026-01-01T00:00:01Z' }] : [];
-      if (opts.myAuthor !== undefined) mine.author = opts.myAuthor;
-      if (other[0] && opts.winnerAuthor !== undefined) other[0].author = opts.winnerAuthor;
-      const out = { taken: false, claims: [mine].concat(other) };
-      // T6: the claim reports the labels, spec path and fix-introduced flag it read from GitHub; by default they equal the Select copy's.
-      out.labels = opts.claimLabels !== undefined ? pick(opts.claimLabels, n) : opts.selectLabels ? opts.selectLabels(n) : opts.labels || [];
-      out.specPath = '';
-      out.introducedBy = false;
-      Object.assign(out, pick(opts.claimOut, n) || {});
-      if (opts.assignedByRun !== undefined) out.assignedByRun = opts.assignedByRun;
-      return out;
-    }
-    if (l.startsWith('release')) return { ok: true };
-    if (l.startsWith('integrate')) return Object.assign({ ok: true, integrationSha: 'abc1234def', merged: ['a', 'b'] }, pick(opts.integrateOut, n) || {});
-    if (l.startsWith('branch')) return Object.assign({ ok: true, branch: pick(opts.resumeBranch, n) || 'feat/' + n + '-x' }, pick(opts.branch, n) || {});
-    if (l.startsWith('plan')) {
-      const t6 = { acceptanceCriteria: 0, httpOrE2eRows: false };
-      const planRes = pick(opts.planBlocked, n)
-        ? Object.assign({ status: 'blocked', plan: 'P', questions: ['[BA] q1', '[QA] q2'], qaFiles: [], devFiles: [], specRead: 'docs/specs/a.md' }, t6, pick(opts.planOut, n) || {})
-        : Object.assign({ status: 'ready', plan: 'PLAN' + n, questions: [], qaFiles: opts.qaFiles || [], devFiles: opts.devFiles || ['src/x.py'], specRead: 'docs/specs/a.md' }, t6, pick(opts.planOut, n) || {});
-      for (const k of Object.keys(planRes)) if (planRes[k] === undefined) delete planRes[k];
-      return planRes;
-    }
-    if (l.startsWith('qa-fix')) {
-      return Object.assign({ status: 'done', summary: 'qf', commits: [], filesChanged: [], assumptions: [], outOfScope: [], touchesUi: false, specRead: 'none' }, pick(opts.qaFixOut, n) || {});
-    }
-    if (l.startsWith('qa')) {
-      return Object.assign({ status: 'done', tests: [{ rowId: 'T1.1', test: 'test_t1_1' }], filesChanged: opts.qaFiles || [], questions: [], specRead: 'docs/specs/a.md' }, opts.qaOut || {});
-    }
-    if (l.startsWith('commit')) return { ok: true, commits: ['t1 test(#1): x', 'f1 feat(#1): y'], failedFirst: opts.failedFirst !== false, failureNote: '404' };
-    if (l.startsWith('fix') && opts.fixOut !== undefined) {
-      const f = pick(opts.fixOut, n);
-      if (f === null) return null;
-      return Object.assign({ status: 'done', summary: 'f', commits: [], filesChanged: [], assumptions: [], outOfScope: [], touchesUi: false, specRead: 'none' }, f);
-    }
-    if (l.startsWith('implement') || l.startsWith('fix')) {
-      return Object.assign(
-        { status: 'done', summary: 's', commits: ['a b'], filesChanged: ['src/x.py'], assumptions: [], outOfScope: [], touchesUi: false, specRead: 'docs/specs/a.md' },
-        pick(opts.devOut, n) || {},
-      );
-    }
-    if (l.startsWith('check')) {
-      checkCalls[n] = (checkCalls[n] || 0) + 1;
-      const failures = opts.checkFail?.(n, checkCalls[n]) ||
-        (opts.checkFirstFails && checkCalls[n] === 1 ? [{ check: 'test', output: 'boom' }] : []);
-      return checkReply({ checks: args.config.checks, prompt, failures, head: checkHead });
-    }
-    if (l.startsWith('verify')) return Object.assign({ ran: true, mode: 'http', steps: [], notes: '', head: checkHead }, pick(opts.verify, n) || {});
-    // The scan agent runs bin/devflow-scan and returns its hits; the stub scans opts.diff with the same helpers.
-    if (l.startsWith('scan')) {
-      const text = pick(opts.diff, n);
-      if (text === null) return null;
-      if (opts.scanFails) return { scanned: false, hits: [], error: 'fatal: bad revision' };
-      const h = await helpers();
-      return { scanned: true, hits: h.scanWeakenedChecks(text || '', h.checkConfigGlobs(args.config.checks)) };
-    }
-    if (l.startsWith('review')) {
-      const r = pick(opts.review, n, o.agentType);
-      return Object.assign({ issueRead: true }, r ? JSON.parse(JSON.stringify(r)) : { verdict: 'pass', findings: [] });
-    }
-    if (l.startsWith('changed-files')) return opts.changedFiles !== undefined ? pick(opts.changedFiles, n) : { ok: true, files: ['src/x.py'] };
-    if (l.startsWith('decisions')) return { ok: true, appended: ['- line'] };
-    if (l.startsWith('ship')) return Object.assign({ ok: true, prNumber: 100 + n, url: 'u' + n }, pick(opts.ship, n) || {});
-    if (l.startsWith('retreat')) return { ok: true };
-    if (l.startsWith('blocked')) return { ok: true, pushed: false };
-    if (l.startsWith('restore')) return { ok: true };
-    throw new Error('unexpected agent ' + l);
-  };
-  const parallel = async (fns) => Promise.all(fns.map((f) => f()));
-  const fn = new AsyncFunction('args', 'agent', 'phase', 'log', 'parallel', SRC);
-  const rep = await fn(args, agent, () => {}, (m) => logs.push(m), parallel);
-  return { rep, calls, logs };
-}
-async function helpers() {
-  const fn = new AsyncFunction('args', 'agent', 'phase', 'log', 'parallel', SRC);
-  return fn({ exports: true }, null, () => {}, () => {}, null);
-}
 const labels = (calls) => calls.map((c) => c.l.split(' ')[0]);
 const prompt = (calls, label) => (calls.find((c) => c.l.startsWith(label)) || {}).prompt || '';
 const has = (calls, label) => calls.some((c) => c.l.startsWith(label));
@@ -299,10 +178,10 @@ test('verify takes the lock unless verify.lock is false', async () => {
   const cfg = { ...CFG, verify: { modes: ['http'], devServer: { run: 'make run', url: 'http://127.0.0.1:5050' } } };
   // Verify runs for UI changes, e2e labels or http rows; a UI change is the simplest trigger here.
   let r = await run({ ...BASE, config: cfg, issues: [1] }, { devOut: { touchesUi: true } });
-  assert.match(prompt(r.calls, 'verify'), /devflow-verify\.lock/);
+  assert.match(prompt(r.calls, 'verify'), /lock acquire --name verify/);
   r = await run({ ...BASE, config: { ...cfg, verify: { ...cfg.verify, lock: false } }, issues: [1] }, { devOut: { touchesUi: true } });
   assert.ok(has(r.calls, 'verify'));
-  assert.doesNotMatch(prompt(r.calls, 'verify'), /devflow-verify\.lock/);
+  assert.doesNotMatch(prompt(r.calls, 'verify'), /lock acquire --name verify/);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -313,7 +192,7 @@ const diffOf = (file, hunk, extra = '') =>
   `diff --git a/${file} b/${file}\n${extra}--- a/${file}\n+++ b/${file}\n${hunk}\n`;
 
 test('parseDiff reads files, line numbers and deletions', async () => {
-  const { parseDiff } = await helpers();
+  const { parseDiff } = scanner;
   const text = diffOf('src/a.py', '@@ -10,2 +12,3 @@\n-old\n+new1\n+new2') + diffOf('tests/test_b.py', '@@ -1,3 +0,0 @@\n-def test_x():\n-    assert 1', 'deleted file mode 100644\n');
   const files = parseDiff(text);
   assert.equal(files.length, 2);
@@ -323,7 +202,7 @@ test('parseDiff reads files, line numbers and deletions', async () => {
 });
 
 test('scanWeakenedChecks finds every kind of weakened check', async () => {
-  const { scanWeakenedChecks, checkConfigGlobs } = await helpers();
+  const { scanWeakenedChecks, checkConfigGlobs } = scanner;
   const globs = checkConfigGlobs([{ name: 'lint', run: '.venv/bin/ruff check .' }, { name: 'test', run: 'make test' }, { name: 'e2e', run: 'scripts/e2e.sh' }]);
   const text = [
     diffOf('src/a.py', '@@ -0,0 +1,6 @@\n+import os  # noqa: F401\n+x = f()  # type: ignore\n+try:\n+    g()\n+except Exception:\n+    pass'),
@@ -356,7 +235,7 @@ test('scanWeakenedChecks finds every kind of weakened check', async () => {
 });
 
 test('scanWeakenedChecks ignores clean changes and moved assertions', async () => {
-  const { scanWeakenedChecks, checkConfigGlobs } = await helpers();
+  const { scanWeakenedChecks, checkConfigGlobs } = scanner;
   const text = [
     diffOf('src/a.py', '@@ -1 +1,2 @@\n-x = 1\n+x = 2\n+# a comment about noqa-free code is fine'),
     diffOf('tests/test_a.py', '@@ -3,2 +3,3 @@\n-    assert a == 1\n+    assert a == 2\n+    assert b == 3'),
@@ -368,7 +247,7 @@ test('scanWeakenedChecks ignores clean changes and moved assertions', async () =
 });
 
 test('checkConfigGlobs adds Makefile for make checks and script paths, not tool binaries', async () => {
-  const { checkConfigGlobs } = await helpers();
+  const { checkConfigGlobs } = scanner;
   const globs = checkConfigGlobs([{ name: 'a', run: 'make lint' }, { name: 'b', run: './bin/check --all' }, { name: 'c', run: '.venv/bin/pytest -q' }]);
   assert.ok(globs.includes('Makefile') && globs.includes('bin/check') && globs.includes('.claude/devflow.json'));
   assert.ok(!globs.some((g) => g.includes('.venv')));
@@ -665,7 +544,7 @@ test('Review runs as the plugin reviewer agent, configurable and with a fallback
 });
 
 test('parseDiff: --- and +++ inside a hunk are content lines, not file headers', async () => {
-  const { parseDiff, scanWeakenedChecks } = await helpers();
+  const { parseDiff, scanWeakenedChecks } = scanner;
   const text = 'diff --git a/db/schema.sql b/db/schema.sql\nindex 1..2 100644\n--- a/db/schema.sql\n+++ b/db/schema.sql\n@@ -3,2 +3,2 @@\n--- old comment\n-select 1;\n+++ new counter\n+select 2;\n' +
     diffOf('tests/test_a.py', '@@ -1,2 +1,1 @@\n-def test_x():\n-    assert 1\n+x = 1');
   const files = parseDiff(text);
@@ -696,7 +575,7 @@ test('a root-cause round that edits a QA file ships with a decision', async () =
 const scanKinds = (scan, text, globs, ignore) => scan(text, globs, ignore).map((h) => `${h.file}:${h.line} ${h.kind}`);
 
 test('package.json hits only on script and tool-config lines, whatever the checks run', async () => {
-  const { scanWeakenedChecks, checkConfigGlobs } = await helpers();
+  const { scanWeakenedChecks, checkConfigGlobs } = scanner;
   assert.ok(!checkConfigGlobs([{ name: 't', run: 'npm test' }]).includes('**/package.json'));
   const kinds = (hunk) => scanKinds(scanWeakenedChecks, diffOf('web/package.json', hunk), checkConfigGlobs([{ name: 't', run: 'make test' }]));
   assert.deepEqual(kinds('@@ -3 +3 @@\n-    "test": "jest"\n+    "test": "true"'), ['web/package.json:3 check configuration changed']);
@@ -716,7 +595,7 @@ test('package.json hits only on script and tool-config lines, whatever the check
 });
 
 test('checkConfigGlobs covers Makefile when any simple command runs make', async () => {
-  const { checkConfigGlobs, globToRegExp } = await helpers();
+  const { checkConfigGlobs, globToRegExp } = scanner;
   const globs = checkConfigGlobs([{ name: 'lint', run: 'cd web && make lint' }]);
   const covered = (f) => globs.some((g) => globToRegExp(g).test(f));
   assert.ok(covered('web/Makefile') && covered('Makefile'));
@@ -724,7 +603,7 @@ test('checkConfigGlobs covers Makefile when any simple command runs make', async
 });
 
 test('checkConfigGlobs always covers .github scripts and actions', async () => {
-  const { checkConfigGlobs, globToRegExp } = await helpers();
+  const { checkConfigGlobs, globToRegExp } = scanner;
   const globs = checkConfigGlobs([]);
   const covered = (f) => globs.some((g) => globToRegExp(g).test(f));
   assert.ok(!covered('tests/conftest.py'));
@@ -732,7 +611,7 @@ test('checkConfigGlobs always covers .github scripts and actions', async () => {
 });
 
 test('scanWeakenedChecks finds Go, JUnit, Rust, nolint, rubocop and hollow assertions', async () => {
-  const { scanWeakenedChecks } = await helpers();
+  const { scanWeakenedChecks } = scanner;
   const text = [
     diffOf('pkg/a_test.go', '@@ -0,0 +1,2 @@\n+\tt.Skip("flaky")\n+\ttb.SkipNow()'),
     diffOf('pkg/a.go', '@@ -0,0 +1,2 @@\n+\tt.Skip("flaky")\n+\tx := f() //nolint:errcheck'),
@@ -769,7 +648,7 @@ test('scanWeakenedChecks finds Go, JUnit, Rust, nolint, rubocop and hollow asser
 });
 
 test('scanWeakenedChecks treats the new layouts as test files', async () => {
-  const { scanWeakenedChecks } = await helpers();
+  const { scanWeakenedChecks } = scanner;
   for (const f of ['src/test/java/a/B.java', 'a/FooTest.java', 'a/FooTests.java', 'a/FooTest.kt', 'spec/x_spec.rb', 'src/x_spec.rb', 'src/x_test.rs']) {
     const hits = scanWeakenedChecks(diffOf(f, '@@ -1 +0,0 @@\n-gone', 'deleted file mode 100644\n'), []);
     assert.deepEqual(hits.map((h) => h.kind), ['deleted test file'], f);
@@ -777,7 +656,7 @@ test('scanWeakenedChecks treats the new layouts as test files', async () => {
 });
 
 test('scanWeakenedChecks skips line patterns in prose and docs files but not config rules', async () => {
-  const { scanWeakenedChecks, checkConfigGlobs } = await helpers();
+  const { scanWeakenedChecks, checkConfigGlobs } = scanner;
   const line = '@@ -0,0 +1,3 @@\n+Use # noqa or eslint-disable sparingly\n+except Exception: pass\n+@pytest.mark.skip';
   const text = ['README.md', 'notes.txt', 'a.rst', 'a.adoc', 'b.mdx', 'docs/guide.py', 'pkg/docs/x.js'].map((f) => diffOf(f, line)).join('');
   assert.deepEqual(scanWeakenedChecks(text, []), []);
@@ -791,7 +670,7 @@ test('scanWeakenedChecks skips line patterns in prose and docs files but not con
 });
 
 test('conftest.py hits only when it ignores test collection', async () => {
-  const { scanWeakenedChecks, checkConfigGlobs } = await helpers();
+  const { scanWeakenedChecks, checkConfigGlobs } = scanner;
   const kinds = (hunk) => scanKinds(scanWeakenedChecks, diffOf('tests/conftest.py', hunk), checkConfigGlobs([]));
   assert.deepEqual(kinds('@@ -0,0 +1,3 @@\n+@pytest.fixture\n+def db():\n+    return 1'), []);
   assert.deepEqual(kinds('@@ -0,0 +1 @@\n+collect_ignore = ["test_slow.py"]'), ['tests/conftest.py:1 collection ignored']);
@@ -799,7 +678,7 @@ test('conftest.py hits only when it ignores test collection', async () => {
 });
 
 test('scanWeakenedChecks skips files matching the ignore globs entirely', async () => {
-  const { scanWeakenedChecks, checkConfigGlobs } = await helpers();
+  const { scanWeakenedChecks, checkConfigGlobs } = scanner;
   const globs = checkConfigGlobs([{ name: 't', run: 'make test' }]);
   const text = [
     diffOf('tests/engine.test.cjs', '@@ -0,0 +1,2 @@\n+  t.Skip("x")\n+  // nolint'),
@@ -815,7 +694,7 @@ test('scanWeakenedChecks skips files matching the ignore globs entirely', async 
 });
 
 test('scanWeakenedChecks never ignores .claude/devflow.json', async () => {
-  const { scanWeakenedChecks, checkConfigGlobs } = await helpers();
+  const { scanWeakenedChecks, checkConfigGlobs } = scanner;
   const text = diffOf('.claude/devflow.json', '@@ -1 +1,2 @@\n-{}\n+{"scan":{"ignore":["**"]}}\n+x') + diffOf('src/a.py', '@@ -0,0 +1 @@\n+import os  # noqa');
   for (const ignore of [['**'], ['.claude/**'], ['.claude/devflow.json']]) {
     const kinds = scanKinds(scanWeakenedChecks, text, checkConfigGlobs([]), ignore);
@@ -825,7 +704,7 @@ test('scanWeakenedChecks never ignores .claude/devflow.json', async () => {
 });
 
 test('scanWeakenedChecks treats a missing or non-array ignore argument as none', async () => {
-  const { scanWeakenedChecks } = await helpers();
+  const { scanWeakenedChecks } = scanner;
   const text = diffOf('src/a.py', '@@ -0,0 +1 @@\n+import os  # noqa');
   const base = scanWeakenedChecks(text, []);
   assert.equal(base.length, 1);
@@ -1237,7 +1116,7 @@ test('test_t8_10_an_issue_in_review_is_not_selected_or_claimed', async () => {
 // T8.11 (Decision 2026-11-13): reused stacked PR retargets to the base when step 1b finds the parent merged.
 test('test_t8_11_reused_stacked_pr_retargets_to_base_when_parent_merged', async () => {
   const parents = () => [{ issue: 9, prNumber: 90, branch: 'feat/9-p', headRepo: 'o/r', risk: 'low', inRun: false }];
-  const { calls } = await run({ ...BASE, issues: [1] }, { parents, shipRead: { prNumber: 101, prLabels: [] } });
+  const { calls } = await run({ ...BASE, issues: [1] }, { parents, shipRead: { prNumber: 101, prLabels: [], prBase: 'feat/9-p' } });
   const p = prompt(calls, 'ship');
   const s = step0(calls);
   assert.match(s, /feat\/9-p/, 'step 0 names the parent branch as the normal base');
@@ -2035,7 +1914,7 @@ test('T1.18 "test is right" without a dev position leaves the finding open, no b
 
 // ---- #104: QA test rules: no unrelated fixture changes, no branch-state tests ----
 const scan104 = async (file, hunk, extra = '') => {
-  const { scanWeakenedChecks } = await helpers();
+  const { scanWeakenedChecks } = scanner;
   return scanWeakenedChecks(diffOf(file, hunk, extra), []).filter((h) => h.kind === 'changed-existing-test');
 };
 const Q104 = { qaFiles: ['tests/a.test.cjs'], devFiles: ['src/x.js'] };
@@ -2093,7 +1972,7 @@ test('T3.9 a comment-only edit produces no changed-existing-test hit', async () 
 });
 
 test('T3.10 a pure rename produces no changed-existing-test hit', async () => {
-  const { scanWeakenedChecks } = await helpers();
+  const { scanWeakenedChecks } = scanner;
   const text = 'diff --git a/tests/test_a.py b/tests/test_b.py\nsimilarity index 100%\nrename from tests/test_a.py\nrename to tests/test_b.py\n';
   assert.deepEqual(scanWeakenedChecks(text, []).filter((h) => h.kind === 'changed-existing-test'), []);
 });

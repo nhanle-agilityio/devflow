@@ -1,0 +1,671 @@
+{
+  "workflows": {
+    "short": {
+      "report": [
+        {
+          "issue": 1,
+          "status": "pr",
+          "url": "u1",
+          "prNumber": 101,
+          "risk": "low",
+          "stackedOn": [],
+          "branch": "feat/1-x",
+          "mergeState": "unknown",
+          "checksFailing": false,
+          "decisionsReview": false,
+          "path": "short",
+          "reviewRounds": 1,
+          "notes": [],
+          "next": "nothing"
+        }
+      ],
+      "calls": [
+        {
+          "label": "select issues",
+          "prompt": "4a9efefe3161359cff5c08166f1f096a832c7d71a61ae223ae00bfa461c31739",
+          "options": "345b553202fa3f36a63f2a6653e3cc6d08a3dcf54574fd7e54cfcf3f26e3ed46"
+        },
+        {
+          "label": "claim #1",
+          "prompt": "19cdb15d0a414f83b923b0a3805bbfe05fccd95c7e36b6523697a34f2db943f8",
+          "options": "3ff7ad516b85b9b8f2417e47d5cf9f9eca97bde4bf7deacb16483b28283bb09c"
+        },
+        {
+          "label": "branch #1",
+          "prompt": "726aaaec648f06f867bad35737160fbfc13f68f3c7a94c9a911544de47fbabe1",
+          "options": "f37a9285adb58fc907c3b8af0f85db078b3354845ddbc8a95c908fa2bf8f34fe"
+        },
+        {
+          "label": "implement #1",
+          "prompt": "a9bdb99e5282413bfcaad3c2d98a21f39b723a8268f49b90e91d7e301d590f8d",
+          "options": "b8b70c8c6f5ef7103b510ba75b8f190b25720756eb5030b0d3adb5f6288ea579"
+        },
+        {
+          "label": "check #1",
+          "prompt": "fd1247f82033c9893c64895a5f7141838740b70ff47c7a3b825743fe3d5ee011",
+          "options": "bd16b1e2d3cce61daae3eb95c6726afaaea8d1d26f3605cdebfbe3412cb74361"
+        },
+        {
+          "label": "scan #1",
+          "prompt": "1910d734ac6e67ecb029c159f6557663d4198d8964287507ea9ee2570013d3d2",
+          "options": "de796be97bfb5c9ce0f0b680f01adef39d3c618f04291477c83b85ecd61c52c2"
+        },
+        {
+          "label": "review #1 (round 1)",
+          "prompt": "14939fed00288e0ca9d930bc7c05bfd960e0639f41392313520a70f23530275c",
+          "options": "6b652d4d8ab8ebcd5cd72a7b5515b85d320525e4b2a5b6cbe4c1094b636e8a02"
+        },
+        {
+          "label": "claim check #1",
+          "prompt": "00c4628c2716ce1771a13034c6a90c4ac4c1e567c4456459c5a1d3b94ae0e8a5",
+          "options": "8e3d769056c9b2cf0849c92b47eb04ee05ea5149c17f55d8acf6ac01f53eaa9e"
+        },
+        {
+          "label": "ship #1",
+          "prompt": "81a09c09b5e6151b1eb2d592d2ec9f019b872f95c1d46bce7afbea99da720087",
+          "options": "90c7bc38b39344a8c598d9bc72c6a253819bff0602f5bdd5fad436e412e8840e"
+        },
+        {
+          "label": "restore main",
+          "prompt": "1f9734795413e00c37cf41b379a0e1d2e87722f0960ee454f779438219bcb628",
+          "options": "4336ef3b5182117ebd0b86f409d82be02716987580dd7f5ec8805dd1734e7ae0"
+        }
+      ],
+      "logs": [
+        "Candidates: #1; working on at most 3, sequentially.",
+        "#1: pr u1 risk:low"
+      ]
+    },
+    "full": {
+      "report": [
+        {
+          "issue": 1,
+          "status": "pr",
+          "url": "u1",
+          "prNumber": 101,
+          "risk": "high",
+          "stackedOn": [],
+          "branch": "feat/1-x",
+          "mergeState": "unknown",
+          "checksFailing": false,
+          "decisionsReview": false,
+          "path": "full",
+          "reviewRounds": 1,
+          "notes": [
+            "QA and dev ran in parallel; the test commit came first and failed without the change"
+          ],
+          "next": "merge"
+        }
+      ],
+      "calls": [
+        {
+          "label": "select issues",
+          "prompt": "3f28d26bb3649daf76b339bbc1eee5e438cf619420e365fca25262aa294447df",
+          "options": "345b553202fa3f36a63f2a6653e3cc6d08a3dcf54574fd7e54cfcf3f26e3ed46"
+        },
+        {
+          "label": "claim #1",
+          "prompt": "a3c14939bdf51c72dedcbebb1dc6290bcccda2cd20d4d4bd8054191fde8fd31f",
+          "options": "3ff7ad516b85b9b8f2417e47d5cf9f9eca97bde4bf7deacb16483b28283bb09c"
+        },
+        {
+          "label": "branch #1",
+          "prompt": "726aaaec648f06f867bad35737160fbfc13f68f3c7a94c9a911544de47fbabe1",
+          "options": "f37a9285adb58fc907c3b8af0f85db078b3354845ddbc8a95c908fa2bf8f34fe"
+        },
+        {
+          "label": "plan #1",
+          "prompt": "e35ab151db5f5b1d0b3453dfc335ff77516d7dd470a110cfef0f8d4abb576730",
+          "options": "15c152ad7d9be0e85ce7a1102b8c8628e660e33237d6903c354953ab76c24670"
+        },
+        {
+          "label": "qa #1",
+          "prompt": "b01223f90b20c66bc1afbd786e443eaf7b40378918d748ce9d23f3ca2bc55750",
+          "options": "d250692b411b8507b0e59264708a011758ebc2e452effe58366ebedbc238486d"
+        },
+        {
+          "label": "implement #1",
+          "prompt": "a20eb4c3147f5e450f03280c72afaba962ef9d56b12514e362f4f098ea8c0470",
+          "options": "b8b70c8c6f5ef7103b510ba75b8f190b25720756eb5030b0d3adb5f6288ea579"
+        },
+        {
+          "label": "commit #1",
+          "prompt": "3476ace49726cbb8be6088eda2578d4619334f6e78b15e3fdb085828402e936e",
+          "options": "e4a11c66c07c5917f4673c8f8a2472e928d2d50449b1f4e0212a338006f8e74e"
+        },
+        {
+          "label": "check #1",
+          "prompt": "fd1247f82033c9893c64895a5f7141838740b70ff47c7a3b825743fe3d5ee011",
+          "options": "bd16b1e2d3cce61daae3eb95c6726afaaea8d1d26f3605cdebfbe3412cb74361"
+        },
+        {
+          "label": "fix #1",
+          "prompt": "be9f4de898dd47a06206c110cdc8115113327fcc81850f56b0216973b71fb3cf",
+          "options": "4b17aed4d61c5045dad601e69991657ca8250e4abefd5d46bb11ff4c284443d0"
+        },
+        {
+          "label": "check #1 (after fix 1)",
+          "prompt": "761905a81950ff10a9812f8afca9f25c5e17794d5c3ac9363e690b434eacbd7b",
+          "options": "ed5543d1e3f33fd72f843e074c142bd3ff0ffa8cb708f2524c789cd98694c3a1"
+        },
+        {
+          "label": "verify #1",
+          "prompt": "dd665738e48059394e9e9af3b7841e125f4f54e7205dbb2c083f60dbb193909a",
+          "options": "c22e4cf58fced156a4be364e0c00e63d2847e331b36c61c4efc14d1076865bf4"
+        },
+        {
+          "label": "scan #1",
+          "prompt": "1910d734ac6e67ecb029c159f6557663d4198d8964287507ea9ee2570013d3d2",
+          "options": "de796be97bfb5c9ce0f0b680f01adef39d3c618f04291477c83b85ecd61c52c2"
+        },
+        {
+          "label": "review #1 (round 1)",
+          "prompt": "c2bd9abab11794e241007cb41c172c21b3baab325f312d7176e16699a199ec8a",
+          "options": "a77bc37f9cc05586015a76ac93572ef41379a6e564cca7d7664069500116431f"
+        },
+        {
+          "label": "claim check #1",
+          "prompt": "00c4628c2716ce1771a13034c6a90c4ac4c1e567c4456459c5a1d3b94ae0e8a5",
+          "options": "8e3d769056c9b2cf0849c92b47eb04ee05ea5149c17f55d8acf6ac01f53eaa9e"
+        },
+        {
+          "label": "ship #1",
+          "prompt": "c21739f50ff9f47e0e6bbd6b7bd3a726f00523feb8a89ff64cc851124353763a",
+          "options": "2cd338972339899c5823ae0dd9d416c10f5f7df04def63f3919d3e61814d0fcd"
+        },
+        {
+          "label": "restore main",
+          "prompt": "1f9734795413e00c37cf41b379a0e1d2e87722f0960ee454f779438219bcb628",
+          "options": "4336ef3b5182117ebd0b86f409d82be02716987580dd7f5ec8805dd1734e7ae0"
+        }
+      ],
+      "logs": [
+        "Candidates: #1; working on at most 3, sequentially.",
+        "#1: QA writes tests/test_a.py while dev writes the change.",
+        "#1: no risk label; treated as high (human merge).",
+        "#1: pr u1 risk:high [QA and dev ran in parallel; the test commit came first and failed without the change]"
+      ]
+    },
+    "resumed": {
+      "report": [
+        {
+          "issue": 1,
+          "status": "pr",
+          "url": "u1",
+          "prNumber": 101,
+          "risk": "high",
+          "stackedOn": [],
+          "branch": "fix/1-old-slug",
+          "mergeState": "unknown",
+          "checksFailing": false,
+          "decisionsReview": false,
+          "path": "full",
+          "reviewRounds": 1,
+          "notes": [],
+          "next": "merge"
+        }
+      ],
+      "calls": [
+        {
+          "label": "select issues",
+          "prompt": "4a9efefe3161359cff5c08166f1f096a832c7d71a61ae223ae00bfa461c31739",
+          "options": "345b553202fa3f36a63f2a6653e3cc6d08a3dcf54574fd7e54cfcf3f26e3ed46"
+        },
+        {
+          "label": "claim #1",
+          "prompt": "19cdb15d0a414f83b923b0a3805bbfe05fccd95c7e36b6523697a34f2db943f8",
+          "options": "3ff7ad516b85b9b8f2417e47d5cf9f9eca97bde4bf7deacb16483b28283bb09c"
+        },
+        {
+          "label": "branch #1",
+          "prompt": "3839e3b101920a0000dca15e564167a95a16c8513d38f02e2c5a3fe13ad2c801",
+          "options": "f37a9285adb58fc907c3b8af0f85db078b3354845ddbc8a95c908fa2bf8f34fe"
+        },
+        {
+          "label": "plan #1",
+          "prompt": "a4dad92f1740776f7be3f81a6448ccd66e2d6d6f65716509e4bf7a4671869f69",
+          "options": "15c152ad7d9be0e85ce7a1102b8c8628e660e33237d6903c354953ab76c24670"
+        },
+        {
+          "label": "implement #1",
+          "prompt": "0dd9ed04158bc3d5b859afa97e3b5711f32530125aa624ef18959d8a2dbf7197",
+          "options": "b8b70c8c6f5ef7103b510ba75b8f190b25720756eb5030b0d3adb5f6288ea579"
+        },
+        {
+          "label": "check #1",
+          "prompt": "fd1247f82033c9893c64895a5f7141838740b70ff47c7a3b825743fe3d5ee011",
+          "options": "bd16b1e2d3cce61daae3eb95c6726afaaea8d1d26f3605cdebfbe3412cb74361"
+        },
+        {
+          "label": "scan #1",
+          "prompt": "d3c9cba05be6e322300f5390eb29c9e5c92bbbfdd0a3ef50a34a8bc2d0d1e6eb",
+          "options": "de796be97bfb5c9ce0f0b680f01adef39d3c618f04291477c83b85ecd61c52c2"
+        },
+        {
+          "label": "review #1 (round 1)",
+          "prompt": "837a771f4a349032e962548752fd6e01e5d36d60c88f1970a515d723a9fb8057",
+          "options": "a77bc37f9cc05586015a76ac93572ef41379a6e564cca7d7664069500116431f"
+        },
+        {
+          "label": "claim check #1",
+          "prompt": "d26575a17036469b04c3e909eef67b2246434d4c2ff34fcd8a95bb5db94e857d",
+          "options": "8e3d769056c9b2cf0849c92b47eb04ee05ea5149c17f55d8acf6ac01f53eaa9e"
+        },
+        {
+          "label": "ship #1",
+          "prompt": "cdbd7821d16afd4cb1c07664e5c6c1cdf4d4248edf1bf857e33f342a323ddf94",
+          "options": "2cd338972339899c5823ae0dd9d416c10f5f7df04def63f3919d3e61814d0fcd"
+        },
+        {
+          "label": "restore main",
+          "prompt": "1f9734795413e00c37cf41b379a0e1d2e87722f0960ee454f779438219bcb628",
+          "options": "4336ef3b5182117ebd0b86f409d82be02716987580dd7f5ec8805dd1734e7ae0"
+        }
+      ],
+      "logs": [
+        "Candidates: #1; working on at most 3, sequentially.",
+        "#1: no risk label; treated as high (human merge).",
+        "#1: pr u1 risk:high"
+      ]
+    },
+    "isolatedSelect": {
+      "report": {
+        "issues": [
+          {
+            "number": 1,
+            "branch": "feat/1-t1",
+            "from": "origin/main",
+            "parents": "main",
+            "prefix": "feat/1-",
+            "requireExisting": false
+          },
+          {
+            "number": 2,
+            "branch": "feat/2-existing",
+            "from": "origin/main",
+            "parents": "main",
+            "prefix": "",
+            "requireExisting": true
+          }
+        ],
+        "skipped": []
+      },
+      "calls": [
+        {
+          "label": "select issues",
+          "prompt": "6667365783d19722b0c5a02647cabfcf75c24fc03c32e1965c477a60cd343b10",
+          "options": "345b553202fa3f36a63f2a6653e3cc6d08a3dcf54574fd7e54cfcf3f26e3ed46"
+        }
+      ],
+      "logs": []
+    },
+    "isolated": {
+      "report": [
+        {
+          "issue": 1,
+          "status": "pr",
+          "url": "u1",
+          "prNumber": 101,
+          "risk": "low",
+          "stackedOn": [],
+          "branch": "feat/1-t1",
+          "mergeState": "unknown",
+          "checksFailing": false,
+          "decisionsReview": false,
+          "path": "short",
+          "reviewRounds": 1,
+          "notes": [],
+          "next": "nothing"
+        },
+        {
+          "issue": 2,
+          "status": "pr",
+          "url": "u2",
+          "prNumber": 102,
+          "risk": "low",
+          "stackedOn": [
+            101
+          ],
+          "branch": "feat/2-t2",
+          "mergeState": "unknown",
+          "checksFailing": false,
+          "decisionsReview": false,
+          "path": "short",
+          "reviewRounds": 1,
+          "notes": [],
+          "next": "nothing"
+        }
+      ],
+      "calls": [
+        {
+          "label": "select issues",
+          "prompt": "d9e1fd165faf50aba35f83f512c2213cda6b5afaeff3d4653da304f7ea1905ba",
+          "options": "345b553202fa3f36a63f2a6653e3cc6d08a3dcf54574fd7e54cfcf3f26e3ed46"
+        },
+        {
+          "label": "claim #1",
+          "prompt": "19cdb15d0a414f83b923b0a3805bbfe05fccd95c7e36b6523697a34f2db943f8",
+          "options": "3ff7ad516b85b9b8f2417e47d5cf9f9eca97bde4bf7deacb16483b28283bb09c"
+        },
+        {
+          "label": "branch #1",
+          "prompt": "a5d194eb8d22a6d74b823aea909d0da49503ef4e2ca17041a3e62a46a8826be2",
+          "options": "f37a9285adb58fc907c3b8af0f85db078b3354845ddbc8a95c908fa2bf8f34fe"
+        },
+        {
+          "label": "implement #1",
+          "prompt": "ca921bf44771e0ff45879c191ee647407bdf325a29d3d40fe9b631e3599155cb",
+          "options": "b8b70c8c6f5ef7103b510ba75b8f190b25720756eb5030b0d3adb5f6288ea579"
+        },
+        {
+          "label": "check #1",
+          "prompt": "fd1247f82033c9893c64895a5f7141838740b70ff47c7a3b825743fe3d5ee011",
+          "options": "bd16b1e2d3cce61daae3eb95c6726afaaea8d1d26f3605cdebfbe3412cb74361"
+        },
+        {
+          "label": "scan #1",
+          "prompt": "2c71036c28787c07a193d290281f2ebd706f10182b6e3b9458094e2c65f801fd",
+          "options": "de796be97bfb5c9ce0f0b680f01adef39d3c618f04291477c83b85ecd61c52c2"
+        },
+        {
+          "label": "review #1 (round 1)",
+          "prompt": "d0af506d083ef247e2ac4c6e443c6acf8aeb87dc63bcaff5c2860ce53dd5efe4",
+          "options": "6b652d4d8ab8ebcd5cd72a7b5515b85d320525e4b2a5b6cbe4c1094b636e8a02"
+        },
+        {
+          "label": "claim check #1",
+          "prompt": "dd0eb2e9115659e1b704458ddb5075e6075c44078644b2bb9ed96200cf2692c8",
+          "options": "8e3d769056c9b2cf0849c92b47eb04ee05ea5149c17f55d8acf6ac01f53eaa9e"
+        },
+        {
+          "label": "ship #1",
+          "prompt": "0c9a174b9d4647dd01330ed58d49bcd05ac4d0642b1ca335b0ea5cb1517c84c2",
+          "options": "90c7bc38b39344a8c598d9bc72c6a253819bff0602f5bdd5fad436e412e8840e"
+        },
+        {
+          "label": "claim #2",
+          "prompt": "9df98cbca774bd1b86ac4c1bbf0790b0fdefc7e07da5cd3be10e9e638d740acf",
+          "options": "b6e092371f40723c91b6e1d07f64a1544859e0ba33a1356e718c61a51215dba1"
+        },
+        {
+          "label": "branch #2",
+          "prompt": "6fc3a8ed201e6e93ddb4d3bbed72a5d283e2d2917edc982ece7eeb9f175c7801",
+          "options": "bb3da20b17e2d8cfca2b66251399c1ea32928616aa396f0bd50dd1868e995e14"
+        },
+        {
+          "label": "implement #2",
+          "prompt": "f3f71f01216abfa791d3d7f1f09c2ea733d38b727b11f001507721400571455c",
+          "options": "0d34dc7da9bf62b9963d390fdd13e4095e2dfeb0820c2c1b8651236acda0fcc7"
+        },
+        {
+          "label": "check #2",
+          "prompt": "fd1247f82033c9893c64895a5f7141838740b70ff47c7a3b825743fe3d5ee011",
+          "options": "21e627f3672ef3ff8a9049a89d675f46e0c655e8879355a9a3446a8244920de5"
+        },
+        {
+          "label": "scan #2",
+          "prompt": "8524819de1299966a47bf56c55b254b99ea62d4516f1656d9067f26b40d90200",
+          "options": "eb47d3690656e787cdd98bc1a2c9015398f0427a73b666ab0fcce52663752ada"
+        },
+        {
+          "label": "review #2 (round 1)",
+          "prompt": "8cfcea38257d121ed111e29d0b614b642527ef2b6314337953d93d6ea175836e",
+          "options": "238efe8cae8edb3e3d15e93cbbcbce4d799ef81147bdfc55099655507523a51d"
+        },
+        {
+          "label": "claim check #2",
+          "prompt": "6b9e7a122799add89eab176cb634f52c0216c7ce4b046b93ae7254937e629138",
+          "options": "caea0c753035d1545d2694b153a0d1bb9903e926660af94afcbbf09c64e4adff"
+        },
+        {
+          "label": "ship #2",
+          "prompt": "08a5c6dc90e0c13884e85cc58d9ea91deb8f81d30e3884d1c468737630cddf16",
+          "options": "3f59efbfe2b749f8bfb0f0b55e04b0f1fbd0bba2fcc9a9024f5ec8ff4c5dd032"
+        }
+      ],
+      "logs": [
+        "Candidates: #1, #2; working on at most 3, sequentially as a lane (each stacked on the previous one).",
+        "#2: lane, stacked on #1 (PR #101).",
+        "#2: stacked on #101 (feat/1-t1); PR base is feat/1-t1.",
+        "#1: pr u1 risk:low\n#2: pr u2 risk:low stacked on #101"
+      ]
+    }
+  },
+  "helpers": {
+    "parsed": [
+      {
+        "file": "tests/test_a.py",
+        "deleted": false,
+        "added": [
+          {
+            "line": 8,
+            "text": "++ new comment"
+          },
+          {
+            "line": 9,
+            "text": "    assert True"
+          }
+        ],
+        "removed": [
+          {
+            "line": 8,
+            "text": "-- old comment"
+          },
+          {
+            "line": 9,
+            "text": "    assert actual == expected"
+          }
+        ]
+      },
+      {
+        "file": "fixtures/old.txt",
+        "deleted": true,
+        "added": [],
+        "removed": [
+          {
+            "line": 1,
+            "text": "old"
+          }
+        ]
+      },
+      {
+        "file": "bin/check",
+        "deleted": false,
+        "added": [
+          {
+            "line": 2,
+            "text": "exit 0"
+          }
+        ],
+        "removed": [
+          {
+            "line": 2,
+            "text": "exit 1"
+          }
+        ]
+      }
+    ],
+    "defaultGlobs": [
+      ".claude/devflow.json",
+      "**/pyproject.toml",
+      "**/setup.cfg",
+      "**/tox.ini",
+      "**/.flake8",
+      "**/ruff.toml",
+      "**/.ruff.toml",
+      "**/mypy.ini",
+      "**/.mypy.ini",
+      "**/pytest.ini",
+      "**/.coveragerc",
+      "**/.eslintrc*",
+      "**/eslint.config.*",
+      "**/.prettierrc*",
+      "**/tsconfig*.json",
+      "**/jest.config.*",
+      "**/vitest.config.*",
+      "**/playwright.config.*",
+      "**/.golangci.y*ml",
+      ".pre-commit-config.yaml",
+      ".github/workflows/*",
+      ".github/scripts/**",
+      ".github/actions/**"
+    ],
+    "globs": [
+      ".claude/devflow.json",
+      "**/pyproject.toml",
+      "**/setup.cfg",
+      "**/tox.ini",
+      "**/.flake8",
+      "**/ruff.toml",
+      "**/.ruff.toml",
+      "**/mypy.ini",
+      "**/.mypy.ini",
+      "**/pytest.ini",
+      "**/.coveragerc",
+      "**/.eslintrc*",
+      "**/eslint.config.*",
+      "**/.prettierrc*",
+      "**/tsconfig*.json",
+      "**/jest.config.*",
+      "**/vitest.config.*",
+      "**/playwright.config.*",
+      "**/.golangci.y*ml",
+      ".pre-commit-config.yaml",
+      ".github/workflows/*",
+      ".github/scripts/**",
+      ".github/actions/**",
+      "Makefile",
+      "**/Makefile",
+      "bin/check",
+      "scripts/lint.sh"
+    ],
+    "hits": [
+      {
+        "file": "tests/test_a.py",
+        "line": 9,
+        "kind": "hollow assertion",
+        "text": "assert True"
+      },
+      {
+        "file": "tests/test_a.py",
+        "line": 9,
+        "kind": "changed-existing-test",
+        "text": "assert actual == expected"
+      },
+      {
+        "file": "fixtures/old.txt",
+        "line": 1,
+        "kind": "changed-existing-test",
+        "text": "fixtures/old.txt"
+      },
+      {
+        "file": "bin/check",
+        "line": 2,
+        "kind": "check configuration changed",
+        "text": "exit 0"
+      }
+    ],
+    "withIgnore": [
+      {
+        "file": "tests/test_a.py",
+        "line": 9,
+        "kind": "hollow assertion",
+        "text": "assert True"
+      },
+      {
+        "file": "tests/test_a.py",
+        "line": 9,
+        "kind": "changed-existing-test",
+        "text": "assert actual == expected"
+      },
+      {
+        "file": "bin/check",
+        "line": 2,
+        "kind": "check configuration changed",
+        "text": "exit 0"
+      }
+    ]
+  },
+  "cli": {
+    "configured": {
+      "scanned": true,
+      "hits": [
+        {
+          "file": ".claude/devflow.json",
+          "line": 1,
+          "kind": "check configuration changed",
+          "text": "{\"checks\":[{\"name\":\"test\",\"run\":\"cd web && make test | tee results.log\"},{\"name\":\"lint\",\"run\":\"./bin/check scripts/lint.sh || .venv/bin/ruff check .\"}],\"scan\":{\"ignore\":[\"fixtures/**\",\"src/ignored?.py\"]}}"
+        },
+        {
+          "file": "src/main.py",
+          "line": 1,
+          "kind": "noqa",
+          "text": "import sys  # noqa"
+        },
+        {
+          "file": "tests/test_a.py",
+          "line": 2,
+          "kind": "hollow assertion",
+          "text": "assert True"
+        },
+        {
+          "file": "tests/test_a.py",
+          "line": 2,
+          "kind": "changed-existing-test",
+          "text": "assert actual == expected"
+        },
+        {
+          "file": "web/Makefile",
+          "line": 1,
+          "kind": "check configuration changed",
+          "text": "test:"
+        }
+      ],
+      "ignored": [
+        "fixtures/old.txt",
+        "src/ignored1.py"
+      ]
+    },
+    "defaults": {
+      "scanned": true,
+      "hits": [
+        {
+          "file": ".claude/devflow.json",
+          "line": 1,
+          "kind": "check configuration changed",
+          "text": "{\"checks\":[{\"name\":\"test\",\"run\":\"cd web && make test | tee results.log\"},{\"name\":\"lint\",\"run\":\"./bin/check scripts/lint.sh || .venv/bin/ruff check .\"}],\"scan\":{\"ignore\":[\"fixtures/**\",\"src/ignored?.py\"]}}"
+        },
+        {
+          "file": "fixtures/old.txt",
+          "line": 1,
+          "kind": "changed-existing-test",
+          "text": "fixtures/old.txt"
+        },
+        {
+          "file": "src/ignored1.py",
+          "line": 1,
+          "kind": "noqa",
+          "text": "import os  # noqa"
+        },
+        {
+          "file": "src/main.py",
+          "line": 1,
+          "kind": "noqa",
+          "text": "import sys  # noqa"
+        },
+        {
+          "file": "tests/test_a.py",
+          "line": 2,
+          "kind": "hollow assertion",
+          "text": "assert True"
+        },
+        {
+          "file": "tests/test_a.py",
+          "line": 2,
+          "kind": "changed-existing-test",
+          "text": "assert actual == expected"
+        }
+      ]
+    }
+  }
+}
