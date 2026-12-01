@@ -204,11 +204,11 @@ test('M4.2 reports a fresh lock as busy from another worktree', (t) => {
 test('M4.3 preserves a legacy Verify lock whose owner cannot be determined', (t) => {
   const r = repo(t);
   fs.mkdirSync(r.lockDir);
-  const stale = new Date(Date.now() - 31 * 60 * 1000);
-  fs.utimesSync(r.lockDir, stale, stale);
+  const recent = new Date(Date.now() - 29 * 60 * 1000);
+  fs.utimesSync(r.lockDir, recent, recent);
 
   const result = r.lock('acquire', '--wait', '0');
   assertSuccess(result);
   assert.equal(result.acquired, false);
-  assert.equal(fs.statSync(r.lockDir).mtimeMs, stale.getTime());
+  assert.equal(fs.statSync(r.lockDir).mtimeMs, recent.getTime());
 });

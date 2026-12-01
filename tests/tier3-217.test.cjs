@@ -492,7 +492,7 @@ const shipped = laneChild(11, {
   labels: ['agent:review'], pr: { number: 21, state: 'open', merged: false, aheadBy: 2, base: targetBase },
 });
 const landed = laneChild(11, {
-  state: 'closed', pr: { number: 21, state: 'closed', merged: true, mergedAt: tickTime, base: targetBase },
+  state: 'closed', reopenedAt: null, pr: { number: 21, state: 'closed', merged: true, mergedAt: tickTime, base: targetBase },
 });
 const requestTick = (issue, plan) => tick([issue], { requests: plan.requests, baseBranch: targetBase });
 
@@ -991,4 +991,215 @@ test('TC14 Select accepts context-only answer PRs and holds or resumes implement
     assert.equal(result.rep.issues.length, outcome === 'hold' ? 0 : 1, outcome);
     assert.equal(result.rep.issues[0]?.requireExisting === true, outcome === 'resume', outcome);
   }
+});
+
+test('R1 a shared base checkpoint cannot claim a recreated branch of another issue', (t) => {
+  const repo = laneFixture(t, { branchPattern: 'team/{slug}', commitScope: 'api' });
+  const branch = (issue, name, ...extra) => repo.invoke(repo.cwd, [
+    'branch', '--issue', String(issue), '--name', name, '--from', 'origin/main', ...extra,
+  ]);
+  const old = 'team/cleanup';
+  assert.equal(branch(7, old).action, 'created');
+  assert.equal(branch(7, 'team/renamed', '--locate', '--retry-branch', old).retryBranch, old,
+    'the original local branch has creation evidence even before it has commits');
+  repo.git('switch', '-q', 'main');
+  repo.git('branch', '-d', old);
+  assert.equal(branch(8, old).action, 'created');
+  repo.commit('other.txt', 'issue eight', 'feat(api): issue eight');
+  repo.git('push', '-q', 'origin', old);
+  repo.git('switch', '-q', 'main');
+
+  const found = branch(7, 'team/renamed', '--locate', '--retry-branch', old);
+  assert.deepEqual(found, { ok: true, branch: 'team/renamed', exists: false, worktree: null });
+  assert.equal(branch(7, old, '--retry-branch', old).ok, false, 'the ordinary name must not bypass a rejected checkpoint');
+  assert.equal(repo.git('branch', '--show-current'), 'main');
+});
+
+test('R2 Sync cannot recreate a request branch deleted after the final PR read', (t) => {
+  const repo = laneFixture(t);
+  const name = 'fix/11-request';
+  repo.git('switch', '-q', '-c', name);
+  const expected = repo.commit('request.txt', 'before', 'fix(#11): initial');
+  repo.git('push', '-q', 'origin', name);
+  const commit = repo.commit('request.txt', 'after', 'fix(#11): request');
+  const instructions = readSkill('sync').split('## Autopilot requests')[1].split('## 0. Targets')[0];
+  const push = instructions.match(/devflow-run" (push --branch <branch> --remote <remote> --expected-remote-head <head> --retry-commit <commit>)/);
+  assert.ok(push, 'the request path must call the existing guarded push');
+  const args = push[1].replace('<branch>', name).replace('<remote>', 'origin')
+    .replace('<head>', expected).replace('<commit>', commit).split(' ');
+  repo.git('push', '-q', 'origin', '--delete', name);
+  assert.deepEqual(repo.invoke(repo.cwd, args), { ok: true, branch: name, remote: 'origin', pushed: false });
+  assert.equal(repo.git('ls-remote', '--heads', 'origin', name), '');
+  assert.match(instructions, /pushed: false[\s\S]*?re-read[\s\S]*?follow-up/i);
+});
+
+for (const [age, acquired] of [[29, false], [31, true]]) {
+  test(`R3 a ${age}-minute ownerless Verify directory ${acquired ? 'is reclaimed' : 'stays busy'}`, (t) => {
+    const repo = laneFixture(t);
+    const legacy = path.join(repo.cwd, '.git', 'devflow-verify.lock');
+    fs.mkdirSync(legacy);
+    const time = new Date(Date.now() - age * 60 * 1000);
+    fs.utimesSync(legacy, time, time);
+    const lock = (action, ...args) => repo.invoke(repo.cwd, ['lock', action, '--name', 'verify', ...args]);
+    const result = lock('acquire', '--wait', '0', '--owner-pid', String(process.pid));
+    assert.equal(result.acquired, acquired, result.error);
+    assert.equal(fs.existsSync(legacy), !acquired);
+    if (acquired) assert.equal(lock('release', '--token', result.token).released, true);
+  });
+}
+
+test('R4 canceling a Verify operation drains its server while the caller remains alive', async (t) => {
+  const repo = laneFixture(t, { verify: { devServer: { run: 'touch serving; while :; do sleep 1; done' } } });
+  const args = (name, action, ...rest) => [runnerPath, 'lock', action, '--name', name, ...rest];
+  const supervisor = spawn(process.execPath, args('verify', 'acquire', '--wait', '0', '--supervise'), {
+    cwd: repo.cwd, stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const stopped = once(supervisor, 'exit');
+  t.after(() => supervisor.kill('SIGKILL'));
+  let output = '';
+  for await (const chunk of supervisor.stdout.iterator({ destroyOnReturn: false })) {
+    output += chunk;
+    if (output.includes('\n')) break;
+  }
+  const { acquired, token } = JSON.parse(output);
+  assert.equal(acquired, true, output);
+  const serve = spawn(process.execPath, args('verify', 'serve', '--token', token), { cwd: repo.cwd, stdio: 'ignore' });
+  t.after(() => serve.kill('SIGKILL'));
+  const served = once(serve, 'exit');
+  for (let i = 0; i < 100 && !fs.existsSync(path.join(repo.cwd, 'serving')); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(fs.existsSync(path.join(repo.cwd, 'serving')));
+  const acquire = () => repo.invoke(repo.cwd, args('verify', 'acquire', '--wait', '0', '--owner-pid', String(process.pid)).slice(1));
+  assert.equal(acquire().acquired, false);
+  supervisor.kill('SIGTERM');
+  await stopped;
+  await served;
+  const replacement = acquire();
+  assert.equal(replacement.acquired, true);
+  assert.equal(repo.invoke(repo.cwd, args('verify', 'release', '--token', token).slice(1)).released, false);
+  assert.equal(repo.invoke(repo.cwd, args('verify', 'release', '--token', replacement.token).slice(1)).released, true);
+
+  const skill = readSkill('autopilot');
+  assert.match(skill, /lock acquire --name autopilot-<epic> --wait 0 --supervise/);
+  assert.match(skill, /lock renew --name autopilot-<epic> --token <token>/);
+  const { calls } = await run({ ...BASE, config: { ...CFG, verify: { modes: ['http'], devServer: { run: 'true' } } }, issues: [7] }, {
+    labels: ['needs-e2e'],
+  });
+  const verify = calls.find(({ l }) => l.startsWith('verify')).prompt;
+  assert.match(verify, /lock acquire --name verify --supervise/);
+  assert.match(verify, /lock renew --name verify --token/);
+});
+
+test('R5 unattended Sync keeps staged conflict resolutions when setup fails', (t) => {
+  const sync = readSkill('sync');
+  const unattended = sync.split('## Unattended run')[1].split('## Head writes')[0];
+  const conflicts = sync.split('## 3. Conflicts')[1].split('## 4. Review')[0];
+  const repo = laneFixture(t, { worktree: { setup: ['exit 42'] } });
+  const directory = path.join(repo.dir, 'sync-pr-21');
+  const git = (...args) => repo.gitAt(directory, ...args);
+  repo.git('switch', '-q', '-c', 'pr-head');
+  const head = repo.commit('packages.lock', 'PR\n', 'fix(#11): changes');
+  repo.git('switch', '-q', 'main');
+  const base = repo.commit('packages.lock', 'base changed\n', 'Base changes');
+  repo.git('worktree', 'add', '-q', directory, 'pr-head');
+  const merge = spawnSync('git', ['merge', '--no-edit', base], { cwd: directory, encoding: 'utf8' });
+  assert.equal(merge.status, 1);
+  fs.writeFileSync(path.join(directory, 'packages.lock'), 'resolved\n');
+  git('add', 'packages.lock');
+  const setup = repo.invoke(directory, ['worktree', 'setup']);
+  assert.equal(setup.ok, false);
+  assert.match(setup.error, /exit 42/);
+  assert.match(unattended, /worktree reserve[\s\S]*?verify[\s\S]*?HEAD[\s\S]*?MERGE_HEAD/i);
+  assert.doesNotMatch(unattended, /ALWAYS remove the worktree/i);
+  assert.match(conflicts, /setup fails[\s\S]*?retain[\s\S]*?staged[\s\S]*?path[\s\S]*?failing command/i);
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  assert.equal(git('rev-parse', 'MERGE_HEAD'), base);
+  assert.equal(git('show', ':packages.lock'), 'resolved');
+});
+
+test('R6 a request for a reopened issue follows up from its current merge or recorded handoff', () => {
+  const old = { ...landed.pr, number: 19, mergedAt: '2026-11-29T03:00:00Z' };
+  const issue = { ...landed, prs: [old, landed.pr], reopenedAt: '2026-11-30T03:00:00Z' };
+  const saved = requestPlan();
+  assert.deepEqual(requestTick(issue, saved).requestActions, [{ commentId: requestId, issue: 11, action: 'followUp', pr: 21 }]);
+  saved.requests = { [requestId]: { ...queuedRequest, pr: 21 } };
+  assert.deepEqual(requestTick(issue, saved).requestActions, [{ commentId: requestId, issue: 11, action: 'followUp', pr: 21 }]);
+});
+
+test('R6 a maintainer closure without a current merge can finish after a linked follow-up', () => {
+  const issue = { ...landed, prs: [{ ...landed.pr, mergedAt: '2026-11-29T03:00:00Z' }],
+    reopenedAt: '2026-11-30T03:00:00Z' };
+  const saved = requestPlan();
+  for (const closed of [issue, { ...issue, prs: [] }]) {
+    const pending = requestTick(closed, saved);
+    assert.equal(pending.done, false);
+    assert.deepEqual(pending.requestActions, [{ commentId: requestId, issue: 11, action: 'followUp' }]);
+  }
+  const outcome = { kind: 'followUp', url: 'https://example.test/issues/42' };
+  saved.requests = { [requestId]: { ...queuedRequest, outcome } };
+  const resolved = requestTick(issue, saved);
+  assert.deepEqual(resolved.requestActions, []);
+  assert.equal(resolved.done, true);
+});
+
+test('R7 two epics cannot launch into the last repository slot during a delayed listing', (t) => {
+  const repo = laneFixture(t);
+  const linked = path.join(repo.dir, 'epic-2');
+  repo.git('worktree', 'add', '-q', '--detach', linked, 'origin/main');
+  const listing = path.join(repo.dir, 'agents.json');
+  const launches = path.join(repo.dir, 'launches');
+  const stub = path.join(repo.dir, 'claude');
+  const fakeClaude = `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === 'agents') console.log(fs.readFileSync(${JSON.stringify(listing)}, 'utf8'));
+else {
+  const i = args.indexOf('--session-id');
+  if (i < 0) process.exit(2);
+  fs.appendFileSync(${JSON.stringify(launches)}, args[i + 1] + '\\n');
+  console.log(args[i + 1].slice(0, 8));
+}
+`;
+  fs.writeFileSync(stub, fakeClaude, { mode: 0o755 });
+  const active = ['lane-one', 'lane-two'].map((sessionId) => ({
+    sessionId, cwd: repo.cwd, name: 'devflow-lane-1', state: 'working',
+  }));
+  const saveListing = (sessions) => fs.writeFileSync(listing, JSON.stringify(sessions));
+  saveListing(active);
+  const env = { ...process.env, PATH: repo.dir + path.delimiter + process.env.PATH };
+  const call = (cwd, ...args) => repo.invoke(cwd, args, { env });
+  const reserve = (cwd) => call(cwd, 'lock', 'acquire', '--name', 'autopilot-dispatch',
+    '--wait', '0', '--owner-pid', String(process.pid));
+  const release = (cwd, token) => call(cwd, 'lock', 'release', '--name', 'autopilot-dispatch', '--token', token);
+  const start = (cwd, token, issue) => call(cwd, 'lane', 'launch', '--token', token,
+    '--lane', '1', '--issues', String(issue), '--max-lanes', '3');
+  const first = reserve(repo.cwd);
+  assert.equal(first.acquired, true);
+  assert.equal(reserve(linked).acquired, false, 'the second epic cannot check and launch in parallel');
+  const started = start(repo.cwd, first.token, 11);
+  assert.equal(started.launched, true, started.error);
+  assert.equal(release(repo.cwd, first.token).released, true);
+
+  const second = reserve(linked);
+  assert.equal(second.acquired, true);
+  assert.equal(start(linked, second.token, 22).launched, false, 'the unlisted launch still consumes the last slot');
+  saveListing([...active, { ...active[0], sessionId: started.sessionId }]);
+  assert.equal(start(linked, second.token, 22).launched, false, 'the visible session now consumes the slot');
+  assert.equal(fs.readFileSync(launches, 'utf8').trim(), started.sessionId);
+  saveListing([...active, { ...active[0], sessionId: started.sessionId, state: 'done' }]);
+  assert.equal(start(linked, second.token, 22).launched, true, 'a listed terminal session frees its slot');
+  assert.equal(release(linked, second.token).released, true);
+
+  const dispatch = readSkill('autopilot').split('**(d) Dispatch.**')[1].split('**(e) Report.**')[0];
+  assert.match(dispatch, /lock acquire --name autopilot-dispatch[\s\S]*?recheck[\s\S]*?lane launch[\s\S]*?lock release --name autopilot-dispatch/i);
+});
+
+test('R8 worktree setup is documented as repeatable on each effective checkout', () => {
+  const schema = JSON.parse(fs.readFileSync(path.join(root, 'skills/init/templates/devflow.schema.json'), 'utf8'));
+  const design = fs.readFileSync(path.join(root, 'DESIGN.md'), 'utf8');
+  const template = fs.readFileSync(path.join(root, 'skills/init/templates/devflow.json'), 'utf8');
+  assert.match(schema.properties.worktree.properties.setup.description, /each effective checkout/i);
+  assert.match(design.match(/"worktree": .*$/m)[0], /each effective checkout/i);
+  assert.match(template.match(/.*setup commands.*$/m)[0], /each effective checkout/i);
 });
