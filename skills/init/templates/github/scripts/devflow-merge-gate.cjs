@@ -12,6 +12,9 @@ const fs = require('fs');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const exec = promisify(execFile);
+const { createHash } = require('node:crypto');
+
+const reviewBinding = (description) => / \[#(\d+):([a-f0-9]{64})\]$/.exec(description || '');
 
 const CONFIG_PATH = '.claude/devflow.json';
 const CONFLICT_MARKER = '<!-- devflow-gate:conflict -->';
@@ -180,29 +183,49 @@ function linkedIssues(body) {
   return [...nums];
 }
 
-// A check is green when its latest check run succeeded or its latest commit status is success.
-// Read with `reader` (the workflow's GITHUB_TOKEN, granted checks: read and statuses: read): a fine-grained
-// PAT cannot always be given Checks access. Falls back to `github` for callers that pass no reader.
-async function checksGreen({ github, reader, context }, sha, names) {
-  const { owner, repo } = context.repo;
-  const client = reader || github;
-  const runs = await client.paginate(client.rest.checks.listForRef, { owner, repo, ref: sha, per_page: 100 });
-  const statuses = await client.paginate(client.rest.repos.listCommitStatusesForRef, {
-    owner, repo, ref: sha, per_page: 100,
+function reviewState(statuses, pr) {
+  // Statuses are newest first. The same SHA can appear on multiple PRs or on both sides of a retarget.
+  const latest = statuses.find((status) => {
+    if (status.context !== REVIEW_CONTEXT || status.creator?.login !== REVIEW_BOT) return false;
+    const bound = reviewBinding(status.description);
+    return !bound || bound[1] === String(pr.number);
   });
+  const baseKey = createHash('sha256').update(pr.base.ref).digest('hex');
+  return latest && (reviewBinding(latest.description)?.[2] === baseKey ? latest.state : 'needs fresh review');
+}
+
+function readStatuses({ github, reader, context }, sha) {
+  const client = reader || github;
+  return client.paginate(client.rest.repos.listCommitStatusesForRef, {
+    ...context.repo, ref: sha, per_page: 100,
+  });
+}
+
+// Review requires a bound status. Other checks can use a successful check run or status.
+// Read with the workflow's GITHUB_TOKEN when available, since the PAT may lack Checks access.
+async function checksGreen(ctx, pr, names) {
+  const { github, reader, context } = ctx;
+  const client = reader || github;
+  const sha = pr.head.sha;
+  const runs = await client.paginate(client.rest.checks.listForRef, { ...context.repo, ref: sha, per_page: 100 });
+  const statuses = await readStatuses(ctx, sha);
   let reason = null;
   let running = false;
   let failed = false;
   for (const name of names) {
+    if (name === REVIEW_CONTEXT) {
+      const state = reviewState(statuses, pr);
+      if (state === 'success') continue;
+      if (state === 'pending') running = true;
+      if (state === 'failure' || state === 'error') failed = true;
+      reason ||= `waiting for ${name}: ${state || 'missing'}`;
+      continue;
+    }
     const mine = runs
       .filter((r) => r.name === name)
       .sort((a, b) => String(b.started_at || '').localeCompare(String(a.started_at || '')) || b.id - a.id);
     const latestRun = mine[0];
-    // Newest first. Anyone with write access can create a commit status, so the review verdict only
-    // counts when the review workflow's own token created it.
-    const latestStatus = statuses.find(
-      (s) => s.context === name && (name !== REVIEW_CONTEXT || s.creator?.login === REVIEW_BOT),
-    );
+    const latestStatus = statuses.find((s) => s.context === name);
     const runOk = latestRun && latestRun.status === 'completed' && latestRun.conclusion === 'success';
     const statusOk = latestStatus && latestStatus.state === 'success';
     if (runOk || statusOk) continue;
@@ -973,7 +996,8 @@ async function evaluate(ctx, config, listed, state) {
   behind ??= await behindCount(ctx, pr);
   if (behind > 0) return updateBehind(ctx, config, pr, dependencies, state, behind, dryRun);
 
-  const checks = await checksGreen(ctx, pr.head.sha, effectiveRequiredChecks(config));
+  const required = effectiveRequiredChecks(config);
+  const checks = await checksGreen(ctx, pr, required);
   if (!checks.ok) {
     // A candidate whose checks are running holds the update slot so a later branch is not updated meanwhile.
     if (checks.inFlight) state.slotTaken = true;
@@ -983,6 +1007,10 @@ async function evaluate(ctx, config, listed, state) {
   const open = await unresolvedThreads(ctx, pr);
   if (open > 0) return { action: 'skipped', reason: `${open} unanswered review threads` };
 
+  if (!dryRun && required.includes(REVIEW_CONTEXT)) {
+    const review = reviewState(await readStatuses(ctx, pr.head.sha), pr);
+    if (review !== 'success') return { action: 'skipped', reason: `waiting for ${REVIEW_CONTEXT}: ${review || 'missing'}` };
+  }
   const final = await recheckCandidate(ctx, config, pr, dependencies);
   if (final.reason) return final;
   if (final.pr.mergeable_state === 'behind') {

@@ -6,7 +6,7 @@
 //        devflow-run restore --to <branch>
 //        devflow-run commit < payload.json   (paths may be absolute under the repository root; optional testLock
 //                                             names a lock held during the red check)
-//        devflow-run push --branch <branch> [--remote origin]
+//        devflow-run push --branch <branch> [--remote origin] [--expected-remote-head <sha> --retry-commit <sha>]
 //        devflow-run pr-body [--template <path>] < payload.json
 //        devflow-run lock acquire --name <name> [--wait <seconds>]
 //        devflow-run lock release --name <name>
@@ -268,7 +268,7 @@ function runRestore(args) {
 }
 
 function runPush(args) {
-  const options = optionsFor(args, ['branch', 'remote']);
+  const options = optionsFor(args, ['branch', 'remote', 'expected-remote-head', 'retry-commit']);
   const protectedName = protectedMatcher(readConfig(CONFIG_PATH));
   const branch = checkRefName(options.branch);
   const remote = options.remote ?? 'origin';
@@ -277,7 +277,31 @@ function runPush(args) {
     throw new Error(`Branch ${branch} is not the current branch`);
   }
   if (!remote) throw new Error('Expected a remote');
-  git('push', '-u', '--no-follow-tags', '--', remote, `refs/heads/${branch}:refs/heads/${branch}`);
+  const ref = `refs/heads/${branch}`;
+  const expected = options['expected-remote-head'];
+  const retryCommit = options['retry-commit'];
+  if (expected !== undefined || retryCommit !== undefined) {
+    const sha = /^[a-f0-9]{40}$/;
+    if (!sha.test(expected || '') || !sha.test(retryCommit || '') || git('rev-parse', 'HEAD').trim() !== retryCommit) {
+      throw new Error('Expected the retry commit at the current branch head');
+    }
+    const headers = git('--no-replace-objects', 'cat-file', 'commit', retryCommit).split('\n\n', 1)[0];
+    const parents = headers.split('\n').filter((header) => header.startsWith('parent '));
+    if (parents.length !== 1 || parents[0] !== `parent ${expected}`) {
+      throw new Error('Expected a retry commit directly on top of the existing remote head');
+    }
+    // Pin the source commit and require the advertised destination to be its parent.
+    // The lease makes branch creation impossible and can only perform a fast-forward here.
+    const push = gitResult('push', '--no-follow-tags', `--force-with-lease=${ref}:${expected}`, '--',
+      remote, `${retryCommit}:${ref}`);
+    if (push.status !== 0) {
+      const actual = git('ls-remote', '--heads', '--', remote, ref).trim();
+      if (actual !== `${expected}\t${ref}`) return { ok: true, branch, remote, pushed: false };
+      throw new Error(push.stderr.trim() || 'git push failed');
+    }
+  } else {
+    git('push', '-u', '--no-follow-tags', '--', remote, `${ref}:${ref}`);
+  }
   return { ok: true, branch, remote, pushed: true };
 }
 

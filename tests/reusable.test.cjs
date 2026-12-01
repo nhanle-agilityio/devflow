@@ -188,18 +188,23 @@ test('test_t1_9_every_step_gated_on_flag', () => {
       const cond = stepIf(s);
       assert.ok(cond && cond.includes(FLAG_CLAUSE), `${f}: ${s.split('\n')[0]} is gated on the flag (if: ${cond})`);
     }
-    const publish = steps.find((s) => /Publish devflow\/review status/.test(s));
+    const publish = steps.find((s) => /Publish verified devflow\/review status/.test(s));
     assert.ok(publish && /always\(\)/.test(stepIf(publish)) && stepIf(publish).includes(FLAG_CLAUSE), `${f}: publish step`);
   }
 });
 
-// T1.10: the 2.9.0 conditions, by step name ('' = no condition).
-const IF_2_9_0 = [
-  ['Checkout repository', ''],
+// T1.10: enabled review routes only active PRs through carry-over or up to two attempts.
+const ACTIVE_PR = "steps.pending.outputs.active == 'true'";
+const NO_CARRY = "steps.carry.outputs.skip != 'true'";
+const REVIEW_CONDITIONS = [
   ['Set devflow/review to pending', ''],
-  ['Carry over the previous result when only the base was merged', ''],
-  ['Review the PR', "steps.carry.outputs.skip != 'true'"],
-  ['Publish devflow/review status', "always() && steps.carry.outputs.skip != 'true'"],
+  ['Checkout repository', ACTIVE_PR],
+  ['Carry over the previous result when only the base was merged', `${ACTIVE_PR} && github.event.action == 'synchronize'`],
+  ['Review the PR (attempt 1)', `${ACTIVE_PR} && ${NO_CARRY}`],
+  ['Read the first review verdict', "steps.review1.outcome == 'success' && steps.review1.outputs.conclusion == 'success'"],
+  ['Review the PR (attempt 2)', `${ACTIVE_PR} && ${NO_CARRY} && steps.verdict1.outputs.state == ''`],
+  ['Read the second review verdict', "steps.review2.outcome == 'success' && steps.review2.outputs.conclusion == 'success'"],
+  ['Publish verified devflow/review status', `always() && !cancelled() && ${ACTIVE_PR} && ${NO_CARRY}`],
 ];
 function stripFlag(cond) {
   let c = (cond || '').replace(/^\$\{\{\s*|\s*\}\}$/g, '');
@@ -218,14 +223,14 @@ function stripFlag(cond) {
   }
   return c.replace(/\s+/g, ' ').trim();
 }
-test('test_t1_10_conditions_unchanged_when_on', () => {
+test('test_t1_10_conditions_when_review_is_on', () => {
   for (const f of REVIEW_FILES) {
     const steps = stepsOf(read(f)).slice(1);
-    assert.equal(steps.length, IF_2_9_0.length, `${f}: step count`);
+    assert.equal(steps.length, REVIEW_CONDITIONS.length, `${f}: step count`);
     steps.forEach((s, i) => {
-      const [name, old] = IF_2_9_0[i];
+      const [name, condition] = REVIEW_CONDITIONS[i];
       assert.ok(s.startsWith(`      - name: ${name}`), `${f}: step ${i + 1} is "${name}"`);
-      assert.equal(stripFlag(stepIf(s)), old, `${f}: ${name}`);
+      assert.equal(stripFlag(stepIf(s)), condition, `${f}: ${name}`);
     });
   }
 });
@@ -248,6 +253,6 @@ test('test_t1_11_jobs_identical_interface_unchanged', () => {
       ['    permissions:', '      contents: read', '      pull-requests: write', '      issues: read', '      statuses: write', '      id-token: write'].join('\n'),
       f,
     );
-    assert.match(t, /\n  review:\n    if: github\.event\.pull_request\.draft == false\n    runs-on: ubuntu-latest\n/);
+    assert.match(t, /\n  review:\n    if: github\.event\.pull_request\.draft == false && \(github\.event\.action != 'edited' \|\| github\.event\.changes\.base\.ref\.from != null\)\n    runs-on: ubuntu-latest\n/);
   }
 });

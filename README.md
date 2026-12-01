@@ -72,6 +72,10 @@ After approval, run `/devflow:autopilot #<epic>` to sync PRs, apply collaborator
 3. Run `/devflow:doctor` and check **Waiting on you** for the next action. Doctor also reports the **Automatically delete head branches** setting.
 4. After a plugin update, run `/devflow:init --upgrade` to review template and config changes.
 
+For GitHub review and mentions, install the Claude GitHub App on the target repository and add the `CLAUDE_CODE_OAUTH_TOKEN` repository secret. With GitHub review enabled, `/devflow:doctor` looks for a completed App-backed verdict in that repository. If there is no evidence yet, open a sample PR and let the review finish. [Claude Code Action setup guide](https://github.com/anthropics/claude-code-action/blob/main/docs/setup.md#manual-setup-direct-api)
+
+For 3.6.0, run `/devflow:init --upgrade`. Reusable installs pin callers to `v3.6.0` once the tag exists. Copy installs refresh the review workflow and merge gate script. With a separate project base, deploy the same review workflow to the default branch first and then to `baseBranch`. Include the generated review retry permission in `.claude/settings.json` for unattended Sync. Review retries use authenticated `gh` to read commit status history. After the upgrade is deployed, close and reopen each open PR with a legacy `devflow/review` status, or push a new commit to its branch, to get a verdict for its current target base.
+
 ## How a run stays unblocked
 
 | The run handles | You handle |
@@ -103,9 +107,9 @@ With the default question policy, `decide` takes the recommended option and reco
 ## Merge gate
 
 - This optional GitHub Action merges at most one eligible `risk:low` PR per run. Start with `mergeGate.enabled` and `mergeGate.dryRun` both true, then review the summary before turning dry run off.
-- Install the workflow on the default branch, add `DEVFLOW_GATE_TOKEN` (Contents, Pull requests and Issues read/write; checks are read with the workflow token), enable merge commits, and match workflow triggers to the required checks. Review and mention workflows use `CLAUDE_CODE_OAUTH_TOKEN`. [Gate details](DESIGN.md#risk-and-the-merge-gate)
+- Install the workflow on the default branch, add `DEVFLOW_GATE_TOKEN` (Contents, Pull requests and Issues read/write; checks are read with the workflow token), enable merge commits, and match workflow triggers to the required checks. [Gate details](DESIGN.md#risk-and-the-merge-gate)
 - CI and status events wake the gate, and a scheduled pass checks the full queue every 15 minutes. Run `/devflow:init --upgrade` to install the schedule and update the reusable pin or copied gate.
-- The gate requires a mergeable PR on the configured base, green required checks on the current head, and clear review threads. Linked issues must be free of active claims and their dependencies must be closed. Every integrated parent must have merged into the configured base. An empty effective check list stops merges.
+- The gate requires a mergeable PR on the configured base, green required checks on the current head, and clear review threads. Linked issues must be free of active claims and their dependencies must be closed. Every integrated parent must have merged into the configured base. A required `devflow/review` pass must match the PR number, head commit and current target base. An empty effective check list stops merges.
 - Behind PRs queue for an update (`deferred: waits for its turn`). A retargeted child with a merged parent refreshes its diff before the gate judges its risk. Open conflicts get a temporary PR hold and a `/devflow:sync` note. The gate can release its hold once GitHub reports the PR is mergeable. The gate holds `decisions:review` for a human unless `nextTask.trustDecisions` is true.
 - The gate records `devflow-gate-merged` when GitHub confirms the merge. It warns about cleanup failures and keeps branches that stacked children still use.
 
@@ -115,6 +119,7 @@ The close pass runs after same-repository merges by humans or the gate. For a no
 
 - Claude never merges PRs. The guard blocks protected-branch pushes, destructive Git commands, and staging everything at once. [Guard rules](DESIGN.md#guard-hook-hooksguardpy)
 - `/devflow:sync` trusts review input from OWNER, MEMBER, or COLLABORATOR. Other input is marked `ignored: not a collaborator`.
+- For a current `No verdict (retryable)` status, `/devflow:sync` can request one fresh review by pushing a marked empty commit to the existing PR branch. If the retry is exhausted, Sync reports the run link and the issue stays in review.
 - `/devflow:answer` trusts replies from OWNER, MEMBER, or COLLABORATOR. Other replies are marked `ignored: not a collaborator`.
 - The allow list includes read-only `Bash(gh issue view:*)` for issue context. Ship files out-of-scope follow-ups under `needs-triage` for a human to assess.
 

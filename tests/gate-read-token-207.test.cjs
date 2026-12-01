@@ -3,6 +3,7 @@
 // non-default base branch.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const gate = require('../skills/init/templates/github/scripts/devflow-merge-gate.cjs');
@@ -51,14 +52,18 @@ function client({ prs = [], issues = {}, green = [], deny = [] } = {}) {
     },
     repos: {
       compareCommitsWithBasehead: rec('compare', () => ({ data: { behind_by: 0 } })),
-      listCommitStatusesForRef: rec('statuses', () => ({ data: [] })),
+      listCommitStatusesForRef: rec('statuses', ({ ref }) => {
+        const pr = prs.find((entry) => entry.head.sha === ref);
+        if (!pr || !green.includes(ref)) return { data: [] };
+        const baseKey = createHash('sha256').update(pr.base.ref).digest('hex');
+        return { data: [{
+          context: 'devflow/review', state: 'success', creator: { login: 'github-actions[bot]' },
+          description: `Review passed [#${pr.number}:${baseKey}]`,
+        }] };
+      }),
     },
     checks: {
-      listForRef: rec('checks', ({ ref }) => ({
-        data: { check_runs: green.includes(ref) ? [
-          { name: 'devflow/review', status: 'completed', conclusion: 'success', id: 1, started_at: '2026-01-01' },
-        ] : [] },
-      })),
+      listForRef: rec('checks', () => ({ data: { check_runs: [] } })),
     },
     issues: {
       get: rec('issues.get', ({ issue_number }) => ({ data: issues[issue_number] || makeIssue(issue_number) })),
