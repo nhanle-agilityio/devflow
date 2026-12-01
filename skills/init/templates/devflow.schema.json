@@ -223,7 +223,7 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 },
           "default": [],
-          "description": "Commands run once in a fresh worktree before any work, e.g. \"make setup\" or \"npm ci\"."
+          "description": "Repeatable commands run on each effective checkout after branch selection and integration, for example \"make setup\" or \"npm ci\"."
         }
       }
     },

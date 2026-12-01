@@ -13,7 +13,7 @@ maxAgentCallsPerTick, agentCallsUsed, nextTaskMaxAgentCalls, activeIssues (issue
 activeLaneIds (full IDs of working and blocked lane sessions in the repository), membershipComplete, requests,
 unknownLanes (true when sessions cannot be read), epic and unmatchedLanes ([{issues: [{number, epic}]}]),
 orphanMinutes (default 15), recentFailures ([{issue, at}]), retryMinutes (default 30) and baseBranch.
-For each child, reopenedAt is the latest reopen timestamp (null when the full history has none).
+For each issue, reopenedAt is the latest reopen timestamp (null when the full history has none).
 Supply implementing PRs in prs (or a single pr), with mergedAt from an individual read for merged PRs.
 For review children, activeClaim and explicitHold flag holds found in the issue's comments.
 Prints ready issues, running, stalled and orphaned issues, close (issues merged into baseBranch),
@@ -140,7 +140,7 @@ function readState(input) {
 
   rawChildren.forEach((issue) => validateIssue(issue, true));
   rawExternal.forEach((issue) => validateIssue(issue, false));
-  const prepare = (issue) => ({ ...issue, pr: selectPR(issue, baseBranch) });
+  const prepare = (issue) => ({ ...issue, prs: issue.prs ?? (issue.pr ? [issue.pr] : []), pr: selectPR(issue, baseBranch) });
   const children = rawChildren.map(prepare);
   const external = rawExternal.map(prepare);
   const uncertainLanes = unmatchedLanes === undefined ? false : hasUnknownLanes(unmatchedLanes, epic, children);
@@ -281,15 +281,21 @@ function planRequests(pending, state) {
   const actions = [];
   for (const [commentId, request] of pending) {
     const issue = state.byNumber.get(request.issue);
-    if (!issue || request.kind === 'answer') continue;
-    const prs = issue.prs ?? (issue.pr ? [issue.pr] : []);
+    if (!issue || (request.kind === 'answer' && issue.state === 'open')) continue;
+    const { prs } = issue;
     const handedOff = prs.find((pr) => pr.number === request.pr);
-    const closedMerge = issue.state === 'closed' && prs.find((pr) => pr.merged && pr.mergedAt);
-    const pr = handedOff?.merged || handedOff?.state === 'open' ? handedOff : closedMerge || issue.pr;
-    if (pr?.merged && pr.mergedAt && (handedOff === pr || issue.state === 'closed'
-      || qualifiesForClose(pr, issue.reopenedAt, state.baseBranch))) {
+    const closed = issue.state === 'closed';
+    const currentMerge = closed && prs.filter((pr) => qualifiesForClose(pr, issue.reopenedAt, state.baseBranch))
+      .sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt))[0];
+    const pr = handedOff?.merged ? handedOff : currentMerge ||
+      (handedOff?.state === 'open' ? handedOff : issue.pr);
+    if (pr?.merged && pr.mergedAt && (handedOff === pr || qualifiesForClose(pr, issue.reopenedAt, state.baseBranch))) {
       actions.push({ commentId, issue: issue.number, action: 'followUp', pr: pr.number });
-    } else if (pr?.state === 'open' && issue.state === 'open' && issue.labels.includes(state.labels.review)
+    } else if (closed) {
+      const uncertain = prs.some((candidate) => candidate.merged && (!candidate.base ||
+        candidate.base === state.baseBranch && (issue.reopenedAt === undefined || !candidate.mergedAt)));
+      if (!uncertain && !handedOff?.merged) actions.push({ commentId, issue: issue.number, action: 'followUp' });
+    } else if (pr?.state === 'open' && issue.labels.includes(state.labels.review)
       && !issue.labels.includes(state.labels.inProgress) && !state.activeIssues.includes(issue.number)) {
       actions.push({ commentId, issue: issue.number, action: 'sync', pr: pr.number });
     }

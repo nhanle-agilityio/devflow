@@ -4,9 +4,10 @@
 // Usage: devflow-run check [--config .claude/devflow.json] [--only <position,...>]
 //        devflow-run branch --issue <n> --name <branch> --from <ref> [--parents <ref,...>] [--remote origin]
 //        devflow-run branch --locate --issue <n> --name <branch> --from <ref> [--prefix <prefix>] [--retry-branch <branch>]
-//        devflow-run worktree reserve|release --path <absolute path>
+//        devflow-run worktree reserve|release --path <absolute path> [--resume for reserve]
 //        devflow-run worktree setup
 //        devflow-run worktree launch --path <path> --branch <branch> --lane <n> --issues <n,...> [--plugin-dir <dir>]
+//        devflow-run lane launch --token <token> --lane <n> --issues <n,...> --max-lanes <n> [--path <path> --branch <branch>] [--plugin-dir <dir>]
 //        devflow-run merge --issue <n> --ref <ref>
 //        devflow-run baseline --save --branch <branch>
 //        devflow-run restore --to <branch>
@@ -14,7 +15,7 @@
 //                                             names a lock held during the red check)
 //        devflow-run push --branch <branch> [--remote origin] [--head <sha>] [--expected-remote-head <sha> --retry-commit <sha>]
 //        devflow-run pr-body [--template <path>] < payload.json
-//        devflow-run lock acquire --name <name> [--wait <seconds>] [--owner-pid <pid>]
+//        devflow-run lock acquire --name <name> [--wait <seconds>] [--owner-pid <pid> | --supervise]
 //        devflow-run lock release|renew --name <name> --token <token>
 //        devflow-run lock serve|stop --name verify --token <token>
 //        devflow-run park --issue <n> --stage <stage>   (stashes uncommitted work as "devflow #<n> blocked at <stage>")
@@ -99,7 +100,7 @@ function runCheck({ name, run: command, timeoutSeconds = DEFAULT_TIMEOUT }, cwd,
           if (lease.server) {
             monitor = setInterval(() => {
               const held = readLease(lease.name)?.lease;
-              if (held?.token !== lease.token || held.stopping || !ownerAlive(held.owner)) {
+              if (held?.token !== lease.token || held.stopping || !leaseOwnerAlive(held)) {
                 try {
                   process.kill(-child.pid, 'SIGKILL');
                 } catch (error) {
@@ -247,7 +248,8 @@ function runWorktree([action, ...args]) {
     return setupCheckout(commands, cwd).then(() => ({ ok: true }));
   }
   if (!['reserve', 'release', 'launch'].includes(action)) throw new Error('Expected worktree reserve, release or launch');
-  const options = optionsFor(args, action === 'launch' ? ['path', 'branch', 'lane', 'issues', 'plugin-dir'] : ['path']);
+  const options = optionsFor(args, action === 'launch' ? ['path', 'branch', 'lane', 'issues', 'plugin-dir'] : ['path'],
+    action === 'reserve' ? ['resume'] : []);
   if (!path.isAbsolute(options.path ?? '')) throw new Error('Expected an absolute worktree path');
   const directory = canonicalPath(options.path);
   const key = createHash('sha256').update(directory).digest('hex');
@@ -255,6 +257,7 @@ function runWorktree([action, ...args]) {
   const current = gitResult('rev-parse', '--verify', '--quiet', ref);
   const previous = current.status === 0 ? current.stdout.trim() : '';
   const holder = previous ? git('cat-file', 'blob', previous).trim() : '';
+  if (options.resume && !holder) return { ok: true, reserved: false, reason: `No saved reservation for ${directory}` };
   const session = process.env.CLAUDE_CODE_SESSION_ID;
   if (!session) throw new Error('Cannot verify the current Claude session ID');
   if (action === 'release') {
@@ -264,11 +267,7 @@ function runWorktree([action, ...args]) {
 
   const primary = git('worktree', 'list', '--porcelain', '-z').split('\0', 1)[0].slice('worktree '.length);
   if (directory === canonicalPath(primary)) throw new Error('Refusing to reserve or launch in the primary checkout');
-  const listing = JSON.parse(execFileSync('claude', ['agents', '--json'], { encoding: 'utf8', timeout: 15000 }));
-  if (!Array.isArray(listing) || listing.some((entry) => !path.isAbsolute(entry?.cwd ?? '') ||
-      ![entry.sessionId, entry.id].some((id) => typeof id === 'string' && id.length))) {
-    throw new Error('Cannot verify worktree ownership from Claude sessions');
-  }
+  const listing = claudeSessions();
   const busy = listing.some((entry) => {
     if ((action === 'reserve' && entry.sessionId === session) || ['done', 'failed', 'stopped'].includes(entry.state)) return false;
     const cwd = canonicalPath(entry.cwd);
@@ -289,14 +288,93 @@ function runWorktree([action, ...args]) {
   const checkedOut = locateBranchWorktree(`refs/heads/${branch}`);
   if (!checkedOut || canonicalPath(checkedOut) !== directory) throw new Error(`Cannot verify ${branch} at ${directory}`);
   if (busy) return { ok: true, launched: false, reason };
+  const result = startLane(options, directory);
+  if (result.error || result.status !== 0) throw result.error || new Error(result.stderr.trim() || 'Claude lane launch failed');
+  return { ok: true, launched: true, output: result.stdout.trim() };
+}
+
+function claudeSessions() {
+  const listing = JSON.parse(execFileSync('claude', ['agents', '--json'], { encoding: 'utf8', timeout: 15000 }));
+  if (!Array.isArray(listing) || listing.some((entry) => !path.isAbsolute(entry?.cwd ?? '') ||
+      ![entry.sessionId, entry.id].some((id) => typeof id === 'string' && id.length))) {
+    throw new Error('Cannot verify ownership from Claude sessions');
+  }
+  return listing;
+}
+
+function startLane(options, cwd, sessionId) {
   if (!/^[1-9]\d*$/.test(options.lane ?? '') || !/^[1-9]\d*(?:,[1-9]\d*)*$/.test(options.issues ?? '')) {
     throw new Error('Expected a positive lane number and a comma-separated list of issue numbers');
   }
   const issues = options.issues.split(',').map((number) => `#${number}`).join(' ');
   const plugin = options['plugin-dir'] ? ['--plugin-dir', path.resolve(options['plugin-dir'])] : [];
-  const output = execFileSync('claude', ['--bg', ...plugin, '--name', `devflow-lane-${options.lane}`,
-    `/devflow:next-task ${issues} --chain --isolated`], { cwd: directory, encoding: 'utf8', timeout: 30000 }).trim();
-  return { ok: true, launched: true, output };
+  const id = sessionId ? ['--session-id', sessionId] : [];
+  return spawnSync('claude', ['--bg', ...plugin, ...id, '--name', `devflow-lane-${options.lane}`,
+    `/devflow:next-task ${issues} --chain --isolated`], { cwd, encoding: 'utf8', timeout: 30000 });
+}
+
+function runLane([action, ...args]) {
+  if (action !== 'launch') throw new Error('Expected lane launch');
+  const options = optionsFor(args, ['token', 'lane', 'issues', 'max-lanes', 'path', 'branch', 'plugin-dir']);
+  const maxLanes = Number(options['max-lanes']);
+  if (!Number.isSafeInteger(maxLanes) || maxLanes < 1) throw new Error('Expected a positive lane limit');
+  const held = readLease('autopilot-dispatch')?.lease;
+  if (!held || held.token !== options.token || !leaseOwnerAlive(held) || held.stopping) {
+    throw new Error('A live repository dispatch lease is required');
+  }
+  if (!/^[1-9]\d*$/.test(options.lane ?? '') || !/^[1-9]\d*(?:,[1-9]\d*)*$/.test(options.issues ?? '')) {
+    throw new Error('Expected a positive lane number and a comma-separated list of issue numbers');
+  }
+  const listing = claudeSessions();
+  const worktrees = git('worktree', 'list', '--porcelain', '-z').split('\0\0')
+    .filter(Boolean).map((entry) => canonicalPath(entry.split('\0', 1)[0].slice('worktree '.length)));
+  const inTree = (cwd, root) => cwd === root || cwd.startsWith(root + path.sep);
+  const active = listing.filter((entry) => ['working', 'blocked'].includes(entry.state));
+  const lanes = active.filter((entry) =>
+    entry.name?.startsWith('devflow-lane-') && worktrees.some((tree) => inTree(canonicalPath(entry.cwd), tree)));
+
+  // Dispatches are serialized. Keep the one unlisted start in a shared ref even if its tick exits.
+  const ref = 'refs/devflow/autopilot/pending-lane';
+  const pending = gitResult('rev-parse', '--verify', '--quiet', ref).stdout.trim();
+  if (pending) {
+    const id = git('cat-file', 'blob', pending).trim();
+    const matches = (entry) => entry.sessionId === id || (!entry.sessionId && entry.id && id.startsWith(entry.id));
+    const visible = lanes.some(matches) ||
+      listing.some((entry) => matches(entry) && ['done', 'failed', 'stopped'].includes(entry.state));
+    if (!visible) return { ok: true, launched: false, reason: `Waiting for reserved lane ${id} to appear in the session listing` };
+    git('update-ref', '-d', ref, pending);
+  }
+  if (new Set(lanes.map((entry) => entry.sessionId || entry.id)).size >= maxLanes) {
+    return { ok: true, launched: false, reason: 'Repository lane capacity is full' };
+  }
+
+  let directory = git('rev-parse', '--show-toplevel').trimEnd();
+  if (options.path !== undefined || options.branch !== undefined) {
+    if (!path.isAbsolute(options.path ?? '')) throw new Error('Expected an absolute linked worktree path');
+    directory = canonicalPath(options.path);
+    const branch = checkRefName(options.branch);
+    const holder = locateBranchWorktree(`refs/heads/${branch}`);
+    if (!holder || canonicalPath(holder) !== directory || directory === worktrees[0]) {
+      throw new Error(`Cannot verify linked checkout of ${branch} at ${directory}`);
+    }
+    const key = createHash('sha256').update(directory).digest('hex');
+    const reservation = gitResult('rev-parse', '--verify', '--quiet', `refs/devflow/worktrees/${key}`);
+    const owner = reservation.status === 0 ? git('cat-file', 'blob', reservation.stdout.trim()).trim() : '';
+    if (listing.some((entry) => !['done', 'failed', 'stopped'].includes(entry.state) &&
+        (inTree(canonicalPath(entry.cwd), directory) || (entry.sessionId ? owner === entry.sessionId : owner.startsWith(entry.id))))) {
+      return { ok: true, launched: false, reason: `Worktree is held by another Claude session: ${directory}` };
+    }
+  }
+
+  const sessionId = randomUUID();
+  const sha = execFileSync('git', ['hash-object', '-w', '--stdin'], { input: sessionId, encoding: 'utf8' }).trim();
+  git('update-ref', ref, sha, '0'.repeat(sha.length));
+  const result = startLane(options, directory, sessionId);
+  if (result.error || result.status !== 0) {
+    if (result.status !== null || result.error?.code === 'ENOENT') git('update-ref', '-d', ref, sha);
+    throw result.error || new Error(result.stderr.trim() || 'Claude lane launch failed');
+  }
+  return { ok: true, launched: true, sessionId, output: result.stdout.trim() };
 }
 
 function gitPath(name) {
@@ -436,19 +514,22 @@ function runBranch(args) {
   const issueName = pattern.includes('{issue}') && new RegExp('^' + pattern.split(/(\{type\}|\{issue\}|\{slug\})/).map((part) => (
     part === '{type}' ? '(?:feat|fix|chore|docs|refactor|test)' : part === '{issue}' ? issue : part === '{slug}' ? '(?:[a-z0-9]+(?:-[a-z0-9]+)*)?' : escape(part)
   )).join('') + '$');
-  const issueRef = (name) => `refs/devflow/issues/${issue}/${createHash('sha256').update(name).digest('hex')}`;
+  const creationMarker = `devflow branch for issue #${issue}`;
   const ancestor = (before, after) => gitResult('merge-base', '--is-ancestor', before, after).status === 0;
   const retry = options['retry-branch'];
   let verifiedRetry = false;
   if (retry && (!options['require-existing'] || retry === branch) && !retry.startsWith('-') && !protectedName(retry) && !parents.includes(retry) &&
       gitResult('check-ref-format', localRef(retry)).status === 0) {
-    const saved = commitFor(issueRef(retry));
     const local = commitFor(localRef(retry));
     const tracking = commitFor(remoteRef(retry));
     const tip = !local || (tracking && ancestor(local, tracking)) ? tracking : local;
     const diverged = local && tracking && !ancestor(local, tracking) && !ancestor(tracking, local);
     const scopeIdentifiesIssue = scopePattern.includes('{issue}') || issueName && issueName.test(retry);
-    if (tip && !diverged && ((saved && ancestor(saved, tip)) || ownCommits(tip).some((commit) =>
+    // A branch reflog disappears on deletion. A saved SHA alone can be an ancestor of another issue's work.
+    const creation = local && git('reflog', 'show', '--format=%gs', localRef(retry)).split('\n')
+      .find((subject) => /^devflow branch for issue #\d+$/.test(subject));
+    if (tip && !diverged && (!creation || creation === creationMarker) &&
+      ((creation === creationMarker && tip === local) || ownCommits(tip).some((commit) =>
       issueCommit.test(commit) || (scopeIdentifiesIssue && configuredCommit.test(commit))))) {
       branch = retry;
       verifiedRetry = true;
@@ -458,6 +539,7 @@ function runBranch(args) {
 
   let local = commitFor(localRef(branch));
   let tracking = commitFor(remoteRef(branch));
+  if (retry === branch && !verifiedRetry && (local || tracking)) throw new Error(`Could not verify retry branch: ${retry}`);
   if (!local && !tracking && options['require-existing']) throw new Error(`Branch does not exist: ${branch}`);
   if (!local && !tracking && prefix) {
     const candidates = new Set();
@@ -494,7 +576,10 @@ function runBranch(args) {
 
   if (local) git('switch', '--no-guess', '--', branch);
   else if (tracking) git('switch', '-c', branch, '--track', remoteRef(branch));
-  else git('switch', '--no-track', '-c', branch, start);
+  else {
+    git('update-ref', '--create-reflog', '-m', creationMarker, localRef(branch), start, '0'.repeat(start.length));
+    git('switch', '--no-guess', '--', branch);
+  }
   if (remoteAhead) {
     const fastForward = mergeFromClean(issue, tracking, ['--ff-only']);
     if (fastForward.status !== 0) throw new Error(fastForward.stderr.trim() || 'Fast-forward failed');
@@ -516,7 +601,6 @@ function runBranch(args) {
     conflicts.push({ parent, files });
   }
   const head = commitFor('HEAD');
-  git('update-ref', issueRef(branch), head);
   return { ok: true, branch, action, head, commits, conflicts, ...(baselineSha ? { baselineSha } : {}), ...(parentSha ? { parentSha } : {}) };
 }
 
@@ -724,6 +808,7 @@ async function runCommit() {
 }
 
 const LEASE_HEARTBEAT = 60_000;
+const LEASE_IDLE = 30 * 60_000;
 const TOKEN = /^[0-9a-f-]{36}$/;
 
 function processInfo(pid) {
@@ -735,19 +820,9 @@ function processInfo(pid) {
   return { pid, parent: Number(parent), state, started, command };
 }
 
-function lockOwner(pid) {
-  const fallback = pid ?? process.ppid;
-  let info = processInfo(fallback);
-  if (pid === undefined) {
-    // Bash invocations are short-lived. A Claude CLI ancestor owns the operation across tool calls.
-    for (let child = info; child && child.pid > 1; child = processInfo(child.parent)) {
-      if (/^(?:\S*\/)?claude(?:\s|$)|^(?:\S*\/)?node\s+\S*(?:\/claude|\/claude-code\/cli\.js)(?:\s|$)/.test(child.command)) {
-        info = child;
-        break;
-      }
-    }
-  }
-  if (!info && ownerAlive({ pid: fallback })) return { pid: fallback, started: null };
+function lockOwner(pid = process.ppid) {
+  const info = processInfo(pid);
+  if (!info && ownerAlive({ pid })) return { pid, started: null };
   if (!info || info.state.includes('Z')) throw new Error('Cannot verify the lock owner process');
   return { pid: info.pid, started: info.started };
 }
@@ -761,6 +836,10 @@ function ownerAlive({ pid, started }) {
   } catch (error) {
     return error.code !== 'ESRCH';
   }
+}
+
+function leaseOwnerAlive(lease) {
+  return (!lease.supervised || Date.now() - lease.renewedAt < LEASE_IDLE) && ownerAlive(lease.owner);
 }
 
 function groupAlive(group) {
@@ -823,7 +902,7 @@ function updateLease(name, token, transition) {
 
 function renewLease(name, token) {
   return updateLease(name, token, (lease) =>
-    ownerAlive(lease.owner) ? { ...lease, renewedAt: Date.now() } : undefined);
+    !lease.stopping && leaseOwnerAlive(lease) ? { ...lease, renewedAt: Date.now() } : undefined);
 }
 
 function releaseLock(name, token) {
@@ -832,19 +911,28 @@ function releaseLock(name, token) {
 
 function registerLeaseGroup({ name, token }, group) {
   const registered = updateLease(name, token, (lease) =>
-    !lease.stopping && ownerAlive(lease.owner) && !groupAlive(lease.group) ? { ...lease, group } : undefined);
+    !lease.stopping && leaseOwnerAlive(lease) && !groupAlive(lease.group) ? { ...lease, group } : undefined);
   if (!registered) throw new Error(`Cannot start a command under lock "${name}"`);
 }
 
-async function acquireLock(name, waitSeconds, owner) {
+async function acquireLock(name, waitSeconds, owner, supervised = false) {
   const acquiredAt = Date.now();
-  const lease = { token: randomUUID(), owner, acquiredAt, renewedAt: acquiredAt };
+  const lease = { token: randomUUID(), owner, acquiredAt, renewedAt: acquiredAt, ...(supervised ? { supervised } : {}) };
   const deadline = performance.now() + waitSeconds * 1000;
-  // Releases from older installations are tokenless. An old directory has no owner evidence.
+  // Older installs used empty directories and reclaimed them after 30 minutes.
   const legacy = path.join(git('rev-parse', '--git-common-dir').trimEnd(), `devflow-${name}.lock`);
   while (true) {
     const held = readLease(name);
     const oldLock = fs.lstatSync(legacy, { throwIfNoEntry: false });
+    if (oldLock?.isDirectory() && Date.now() - oldLock.mtimeMs > LEASE_IDLE) {
+      try {
+        fs.rmdirSync(legacy);
+        continue;
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        if (error.code !== 'ENOTEMPTY') throw error;
+      }
+    }
     if (!oldLock && (!held || (!ownerAlive(held.lease.owner) && !groupAlive(held.lease.group)))) {
       lease.acquiredAt = lease.renewedAt = Date.now();
       if (swapLease(name, held, lease)) return { ok: true, acquired: true, token: lease.token };
@@ -880,11 +968,37 @@ async function keepLease(name, token) {
   }
 }
 
+async function superviseLease(name, token) {
+  let canceled = false;
+  const cancel = () => { canceled = true; };
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  for (const signal of signals) process.on(signal, cancel);
+  try {
+    process.stdout.write(JSON.stringify({ ok: true, acquired: true, token, ownerPid: process.pid }) + '\n');
+    while (true) {
+      const held = readLease(name)?.lease;
+      if (held?.token !== token) return;
+      if (canceled || !leaseOwnerAlive(held)) {
+        if (await stopLeaseGroup(name, token)) releaseLock(name, token);
+        return;
+      }
+      await delay(1000);
+    }
+  } finally {
+    for (const signal of signals) process.off(signal, cancel);
+  }
+}
+
 async function stopLeaseGroup(name, token) {
   if (!updateLease(name, token, (lease) => ({ ...lease, stopping: true }))) return false;
   for (let attempt = 0; attempt < 50; attempt++) {
     const held = readLease(name)?.lease;
     if (held?.token !== token || !groupAlive(held.group)) return true;
+    try {
+      process.kill(-held.group, 'SIGKILL');
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error;
+    }
     await delay(100);
   }
   return false;
@@ -895,8 +1009,8 @@ async function runLock([action, ...args]) {
   if (!acquire && !['release', 'renew', 'keep', 'serve', 'stop'].includes(action)) {
     throw new Error('Expected lock acquire, release, renew, serve or stop');
   }
-  const { name, wait = String(DEFAULT_TIMEOUT), token, 'owner-pid': pid } =
-    optionsFor(args, acquire ? ['name', 'wait', 'owner-pid'] : ['name', 'token']);
+  const { name, wait = String(DEFAULT_TIMEOUT), token, 'owner-pid': pid, supervise } =
+    optionsFor(args, acquire ? ['name', 'wait', 'owner-pid'] : ['name', 'token'], acquire ? ['supervise'] : []);
   if (!name || !LOCK_NAME.test(name)) throw new Error('Invalid lock name');
   if (acquire) {
     if (!/^\d+$/.test(wait) || !Number.isSafeInteger(Number(wait) * 1000)) {
@@ -905,7 +1019,12 @@ async function runLock([action, ...args]) {
     if (pid !== undefined && (!/^[1-9]\d*$/.test(pid) || !Number.isSafeInteger(Number(pid)))) {
       throw new Error('Expected --owner-pid to be a positive process ID');
     }
-    const result = await acquireLock(name, Number(wait), lockOwner(pid === undefined ? undefined : Number(pid)));
+    if (supervise && pid !== undefined) throw new Error('Choose --supervise or --owner-pid');
+    const result = await acquireLock(name, Number(wait), lockOwner(supervise ? process.pid : pid && Number(pid)), supervise);
+    if (result.acquired && supervise) {
+      await superviseLease(name, result.token);
+      return;
+    }
     if (result.acquired) {
       const keeper = spawn(process.execPath, [__filename, 'lock', 'keep', '--name', name, '--token', result.token], {
         detached: true, stdio: 'ignore',
@@ -1082,6 +1201,7 @@ async function main([subcommand, ...options]) {
   if (subcommand === 'lock') return runLock(options);
   if (subcommand === 'branch') return runBranch(options);
   if (subcommand === 'worktree') return runWorktree(options);
+  if (subcommand === 'lane') return runLane(options);
   if (subcommand === 'merge') return runMerge(options);
   if (subcommand === 'baseline') return runBaseline(options);
   if (subcommand === 'restore') return runRestore(options);
@@ -1120,6 +1240,7 @@ main(process.argv.slice(2)).catch((error) => {
   process.exitCode = 1;
   return { ok: false, error: error.message, ...(error.requirement ? { requirement: error.requirement } : {}) };
 }).then((result) => {
+  if (!result) return; // The operation supervisor already published its acquisition.
   if (!result.ok) process.exitCode = 1;
   process.stdout.write(JSON.stringify(result) + '\n');
 });

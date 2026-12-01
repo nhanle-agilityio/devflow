@@ -136,7 +136,7 @@ Skills reference bundled files with `${CLAUDE_SKILL_DIR}/templates/...` or `${CL
   },
   "spec": { "testMatrix": true, "qaModel": "opus", "autoReady": "off" }, // QA step of /devflow:spec; qaModel = opus | sonnet
   "nextTask": { "defaultLimit": 3, "maxFixRounds": 2, "maxReviewRounds": 2, "reviewModel": { "low": "sonnet", "high": "opus" }, "maxAgentCalls": 0, "parallelQa": true, "onQuestion": "decide", "trustDecisions": false },  // onQuestion: decide|block, see Decide or block; trustDecisions: the merge gate may merge decisions:review PRs that are risk:low (decide-high PRs are risk:high, so a human merges them); parallelQa: QA agent writes the acceptance tests in parallel with the dev agent
-  "worktree": { "dir": ".claude/worktrees", "setup": [] },  // isolated runs: dir holds the worktrees (keep it in .gitignore); setup commands run once in a fresh worktree
+  "worktree": { "dir": ".claude/worktrees", "setup": [] },  // isolated runs: dir holds the worktrees (keep it in .gitignore); setup commands run on each effective checkout after branch selection and integration
   "dispatch": { "maxLanes": 3, "ignoreHotspots": ["README.md", "CHANGELOG.md"] },  // /devflow:dispatch; optional pluginDir is passed as --plugin-dir to background sessions; ignoreHotspots (paths or * / ** globs) do not join lanes; the fragment directory never needs a lane, so list `<fragmentsDir>/**` there when `changelog.fragmentsDir` is set
   "changelog": { "fragmentsDir": "changelog.d", "file": "CHANGELOG.md" },  // optional; fragmentsDir has no default (unset = off, devflow-changelog exits 2); file defaults to CHANGELOG.md
   "devflowVersion": "3.5.0",                     // plugin version the templates came from (init writes it, init --upgrade updates it)
