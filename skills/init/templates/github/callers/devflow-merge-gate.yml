@@ -5,16 +5,18 @@ name: Devflow Merge Gate
 # devflow repository, pinned to the tag below (/devflow:init --upgrade moves it). Controlled by `mergeGate` in
 # .claude/devflow.json.
 #
-# MUST live on the repository DEFAULT branch: `workflow_run` and `status` triggers only run from there.
+# MUST live on the repository DEFAULT branch: `workflow_run`, `status` and `schedule` triggers only run from there.
 # Secret DEVFLOW_GATE_TOKEN = fine-grained PAT, scoped to this repository only, with Contents: read/write and
 # Pull requests: read/write (pushes and merges made with GITHUB_TOKEN do not trigger CI).
-# Also grant Issues: read/write for epic auto-readying.
+# Also grant Issues: read/write for labels, comments and issue closure.
 # Human merges ready eligible dependents and retarget stacked devflow PRs. The PAT needs no new permissions.
 # If devflow is a private repository: its owner must allow access from this repository (devflow Settings >
 # Actions > General > Access), and add a DEVFLOW_READ_TOKEN secret that can read the devflow repository.
 # /devflow:init fills the workflow_run list below.
 
 on:
+  schedule:
+    - cron: '*/15 * * * *'
   workflow_run:
     # Every workflow that produces a mergeGate.requiredChecks entry, including the review workflow.
     workflows: ["CI", "Claude Code Review"]

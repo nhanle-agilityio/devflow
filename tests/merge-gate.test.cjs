@@ -46,6 +46,7 @@ const shapeThread = (t, query) => {
 function makePr(number, over = {}) {
   return {
     number,
+    state: 'open',
     draft: false,
     body: `Closes #${number + 100}`,
     labels: [{ name: 'devflow' }, { name: 'risk:low' }],
@@ -65,6 +66,8 @@ function makeEnv({
 } = {}) {
   const calls = [];
   const queries = [];
+  const events = [];
+  const gateUser = { id: 1 };
   const rec = (name, fn) => async (args) => {
     calls.push([name, args]);
     return fn ? fn(args) : { data: {} };
@@ -72,7 +75,7 @@ function makeEnv({
   const rest = {
     pulls: {
       list: rec('pulls.list', (a) => ({
-        data: prs.filter((p) => (!a.base || p.base.ref === a.base) && (!a.state || a.state === 'open')),
+        data: prs.filter((p) => (!a.base || p.base.ref === a.base) && (!a.state || p.state === a.state)),
       })),
       get: rec('pulls.get', (a) => ({ data: prs.find((p) => p.number === a.pull_number) })),
       update: rec('pulls.update', (a) => {
@@ -80,7 +83,10 @@ function makeEnv({
         return { data: {} };
       }),
       updateBranch: rec('pulls.updateBranch'),
-      merge: rec('pulls.merge'),
+      merge: rec('pulls.merge', ({ pull_number }) => {
+        prs.find((p) => p.number === pull_number).state = 'closed';
+        return { data: { merged: true } };
+      }),
       listFiles: rec('pulls.listFiles', (a) => ({ data: files[a.pull_number] || [{ filename: 'src/app.js' }] })),
     },
     repos: {
@@ -96,11 +102,24 @@ function makeEnv({
       }),
     },
     checks: { listForRef: rec('checks', (a) => ({ data: { check_runs: runs[a.ref] || [] } })) },
+    users: { getAuthenticated: rec('users.getAuthenticated', () => ({ data: gateUser })) },
     issues: {
       get: rec('issues.get', (a) => {
-        return { data: issues[a.issue_number] || { state: 'open', body: '' } };
+        return { data: issues[a.issue_number] || prs.find((p) => p.number === a.issue_number) || { state: 'open', body: '' } };
       }),
-      addLabels: rec('addLabels'),
+      listEvents: rec('listEvents', () => ({ data: events })),
+      addLabels: rec('addLabels', ({ issue_number, labels }) => {
+        const pr = prs.find((p) => p.number === issue_number);
+        if (pr) {
+          for (const name of labels) {
+            if (pr.labels.some((l) => l.name === name)) continue;
+            const label = { name };
+            pr.labels.push(label);
+            events.push({ id: events.length + 1, label, event: 'labeled', actor: gateUser });
+          }
+        }
+        return { data: {} };
+      }),
       listForRepo: rec('issues.listForRepo', ({ owner, repo, state, per_page = 30, page = 1 }) => ({
         data: listedIssues.filter((issue) =>
           issue.repository_url === `https://api.github.com/repos/${owner}/${repo}`
@@ -113,12 +132,18 @@ function makeEnv({
         return { data: {} };
       }),
       createComment: rec('createComment', (a) => {
-        comments.push({ body: a.body });
-        return { data: {} };
+        const comment = { id: comments.length + 1, body: a.body, user: gateUser };
+        comments.push(comment);
+        return { data: comment };
+      }),
+      updateComment: rec('updateComment', ({ comment_id, body }) => {
+        const comment = comments.find((c) => c.id === comment_id);
+        comment.body = body;
+        return { data: comment };
       }),
       listComments: rec('listComments', () => ({ data: comments })),
     },
-    git: { deleteRef: rec('deleteRef') },
+    git: { deleteRef: rec('deleteRef'), getRef: rec('getRef') },
   };
   const github = {
     rest,
@@ -141,6 +166,7 @@ function makeEnv({
   const chain = {
     addHeading: () => chain,
     addRaw: (t) => (summary.text.push(t), chain),
+    addList: () => chain,
     addTable: (rows) => ((summary.rows = rows), chain),
     write: async () => chain,
   };
@@ -149,7 +175,8 @@ function makeEnv({
   const context = { repo: { owner: 'o', repo: 'r' }, payload: {} };
   const names = (n) => calls.filter(([c]) => c === n);
   const decisions = () => (summary.rows || []).slice(1).map(([pr, action, reason]) => ({ pr, action, reason }));
-  return { github, core, context, calls, queries, names, summary, messages, decisions, comments };
+  const runGit = rec('pushDelete');
+  return { github, core, context, calls, queries, names, summary, messages, decisions, comments, runGit };
 }
 
 const green = (n) => ({
@@ -157,12 +184,12 @@ const green = (n) => ({
 });
 
 async function run(env, config) {
-  await gate({ github: env.github, context: env.context, core: env.core, config });
+  await gate({ github: env.github, context: env.context, core: env.core, runGit: env.runGit, config });
   assert.equal(env.messages.failed, null);
 }
 
 const MUTATIONS = [
-  'pulls.update', 'pulls.updateBranch', 'pulls.merge', 'addLabels', 'removeLabel', 'createComment', 'deleteRef',
+  'pulls.update', 'pulls.updateBranch', 'pulls.merge', 'addLabels', 'removeLabel', 'createComment', 'deleteRef', 'pushDelete',
 ];
 const mutated = (env) => env.calls.filter(([c]) => MUTATIONS.includes(c));
 
@@ -198,12 +225,12 @@ test('stacked base is skipped', async () => {
   assert.match(env.decisions()[0].reason, /stacked on feat\/0/);
 });
 
-test('conflict: labels PR and issue, comments once', async () => {
+test('conflict: records the PR hold and comments once', async () => {
   const env = makeEnv({ prs: [makePr(1, { mergeable: false, mergeable_state: 'dirty' })] });
   await run(env, CONFIG());
   assert.equal(env.decisions()[0].action, 'blocked');
   const labelled = env.names('addLabels').map(([, a]) => a.issue_number).sort();
-  assert.deepEqual(labelled, [1, 101]);
+  assert.deepEqual(labelled, [1]);
   assert.equal(env.names('createComment').length, 1);
   assert.match(env.comments[0].body, /devflow-gate:conflict/);
   assert.match(env.comments[0].body, /devflow:sync/);
@@ -300,9 +327,11 @@ test('all green: merge, retarget children, delete head branch', async () => {
   assert.equal(merge.sha, 'sha1');
   const upd = env.names('pulls.update')[0][1];
   assert.deepEqual([upd.pull_number, upd.base], [2, 'main']);
-  assert.equal(env.names('deleteRef')[0][1].ref, 'heads/feat/1');
+  assert.deepEqual(env.names('pushDelete')[0][1].slice(-3),
+    ['--force-with-lease=refs/heads/feat/1:sha1', 'origin', ':refs/heads/feat/1']);
+  assert.deepEqual(env.names('deleteRef'), []);
   const order = env.calls.map(([c]) => c);
-  assert.ok(order.indexOf('pulls.update') < order.indexOf('deleteRef'));
+  assert.ok(order.indexOf('pulls.update') < order.indexOf('pushDelete'));
 });
 
 test('real merge: commit trailer and one gate-merged comment', async () => {
@@ -317,10 +346,10 @@ test('real merge: commit trailer and one gate-merged comment', async () => {
   assert.ok(posted[0][1].body.startsWith(gate.GATE_MERGED_MARKER));
 });
 
-test('gate-merged comment is posted before cleanup, even when deleteRef fails', async () => {
+test('gate-merged comment is posted before cleanup, even when branch deletion fails', async () => {
   const env = makeEnv({ prs: [makePr(1)], ...green(1) });
-  env.github.rest.git.deleteRef = async (a) => {
-    env.calls.push(['deleteRef', a]);
+  env.runGit = async (args) => {
+    env.calls.push(['pushDelete', args]);
     throw new Error('Reference does not exist');
   };
   await run(env, CONFIG({ method: 'rebase' }));
@@ -329,7 +358,7 @@ test('gate-merged comment is posted before cleanup, even when deleteRef fails', 
   assert.ok(posted[0][1].body.startsWith(gate.GATE_MERGED_MARKER));
   const order = env.calls.map(([c]) => c);
   assert.ok(order.indexOf('pulls.merge') < order.indexOf('createComment'));
-  assert.ok(order.indexOf('createComment') < order.indexOf('deleteRef'));
+  assert.ok(order.indexOf('createComment') < order.indexOf('pushDelete'));
 });
 
 test('rebase merge: no commit title or message', async () => {
@@ -352,6 +381,7 @@ test('fork head branch is not deleted', async () => {
   await run(env, CONFIG());
   assert.equal(env.names('pulls.merge').length, 1);
   assert.equal(env.names('deleteRef').length, 0);
+  assert.equal(env.names('pushDelete').length, 0);
 });
 
 test('dryRun all green: no mutations, "would merge"', async () => {
@@ -415,13 +445,13 @@ test('no linked issue: dependency rule does not apply', async () => {
   assert.equal(env.names('issues.get').length, 0);
 });
 
-test('issue reads are cached within a run', async () => {
+test('priority reads are cached and eligibility reads are fresh for each candidate', async () => {
   const env = makeEnv({
     prs: [makePr(1, { body: 'Closes #7' }), makePr(2, { body: 'Closes #7' })],
     issues: { 7: { state: 'open', body: 'Depends on #50' }, 50: { state: 'open' } },
   });
   await run(env, CONFIG());
-  assert.equal(env.names('issues.get').length, 2); // #7 and #50, once each
+  assert.deepEqual(env.names('issues.get').map(([, args]) => args.issue_number), [7, 7, 50, 7, 50]);
 });
 
 test('candidates are ordered by the linked issue priority, then PR number', async () => {
@@ -1112,16 +1142,25 @@ function stateIssue(number, names = STATE_LABELS, overrides = {}) {
 }
 
 async function runStateLabelMerge(names, labels) {
+  const pr = makePr(1, { body: 'Closes #5 and fixes #6' });
+  const claim = labels?.inProgress || 'agent:in-progress';
+  const withoutClaim = names.filter((name) => name !== claim);
+  const issues = {
+    5: stateIssue(5, withoutClaim, { state: 'open' }),
+    6: stateIssue(6, withoutClaim, { state: 'open' }),
+  };
   const env = makeEnv({
-    prs: [makePr(1, { body: 'Closes #5 and fixes #6' })],
-    issues: {
-      5: stateIssue(5, names, { state: 'open' }),
-      6: stateIssue(6, names, { state: 'open' }),
-    },
+    prs: [pr], issues,
     ...green(1),
   });
-  await run(env, { ...CONFIG(), labels });
+  const config = { ...CONFIG(), labels };
+  await run(env, config);
   assert.equal(env.decisions()[0].action, 'merged');
+  for (const issue of Object.values(issues)) {
+    issue.state = 'closed';
+    if (names.includes(claim)) issue.labels.push({ name: claim });
+  }
+  await runClosePass(env, config, pr);
   const mergeIndex = env.calls.findIndex(([name]) => name === 'pulls.merge');
   assert.ok(mergeIndex >= 0);
   assert.ok(env.calls.slice(0, mergeIndex).every(([name]) => name !== 'removeLabel'),
@@ -1247,7 +1286,8 @@ function autoReadyEnv({ body = '', risk = 'risk:low', extraLabels = [], approved
     104: makeIssue(104, { body: 'Epic: #90' }),
     105: makeIssue(105, { body: 'Epic: #900' }),
   };
-  const env = makeEnv({ prs: [makePr(1)], issues, listedIssues: Object.values(issues), ...green(1) });
+  const pr = makePr(1);
+  const env = makeEnv({ prs: [pr], issues, listedIssues: Object.values(issues), ...green(1) });
   const { github } = env;
 
   const merge = github.rest.pulls.merge;
@@ -1281,6 +1321,7 @@ function autoReadyEnv({ body = '', risk = 'risk:low', extraLabels = [], approved
   env.logs = [];
   env.core.info = (message) => env.logs.push(message);
   env.readied = () => env.names('addLabels').filter(([, args]) => args.labels.includes('agent:ready')).map(([, args]) => args.issue_number);
+  env.pr = pr;
   return env;
 }
 
@@ -1288,9 +1329,25 @@ function autoReadyConfig(autoReady, dryRun = false) {
   return { ...CONFIG({ dryRun }), ...(autoReady === undefined ? {} : { spec: { autoReady } }) };
 }
 
+async function runClosePass(env, config, pr) {
+  env.context.eventName = 'pull_request';
+  env.context.payload = {
+    action: 'closed',
+    repository: { default_branch: BASE },
+    pull_request: { ...pr, state: 'closed', merged: true },
+  };
+  await run(env, config);
+}
+
+async function runAutoReady(env, mode) {
+  const config = autoReadyConfig(mode);
+  await run(env, config);
+  await runClosePass(env, config, env.pr);
+}
+
 test('R1.1 an approved epic readies native and body-linked children after their dependencies close', async () => {
   const env = autoReadyEnv();
-  await run(env, autoReadyConfig('low'));
+  await runAutoReady(env, 'low');
   assert.equal(env.decisions()[0].action, 'merged');
   assert.deepEqual(env.readied().sort(), [102, 103, 104]);
   const comments = env.names('createComment').filter(([, args]) => args.issue_number === 103);
@@ -1302,7 +1359,7 @@ test('R1.1 an approved epic readies native and body-linked children after their 
 test('R1.2 off and missing autoReady preserve manual readiness', async () => {
   for (const mode of ['off', undefined]) {
     const env = autoReadyEnv();
-    await run(env, autoReadyConfig(mode));
+    await runAutoReady(env, mode);
     assert.equal(env.decisions()[0].action, 'merged');
     assert.deepEqual(env.readied(), []);
     assert.deepEqual(env.messages.warnings, []);
@@ -1311,14 +1368,14 @@ test('R1.2 off and missing autoReady preserve manual readiness', async () => {
 
 test('R1.3 an open dependency holds the child', async () => {
   const env = autoReadyEnv({ body: 'Depends on #77' });
-  await run(env, autoReadyConfig('low'));
+  await runAutoReady(env, 'low');
   assert.deepEqual(env.readied().sort(), [102, 104]);
 });
 
 test('R1.4 open questions and the manual-ready marker each hold the child', async () => {
   for (const body of ['## Open questions\n\n- Which API?\n\n## Notes\nNone', 'Ready: manual']) {
     const env = autoReadyEnv({ body });
-    await run(env, autoReadyConfig('low'));
+    await runAutoReady(env, 'low');
     assert.deepEqual(env.readied().sort(), [102, 104]);
   }
 });
@@ -1327,7 +1384,7 @@ test('R1.5 low skips high and unlabelled children while all allows both', async 
   for (const risk of ['risk:high', 'unrelated']) {
     for (const mode of ['low', 'all']) {
       const env = autoReadyEnv({ risk });
-      await run(env, autoReadyConfig(mode));
+      await runAutoReady(env, mode);
       assert.equal(env.readied().includes(103), mode === 'all');
       assert.ok(env.readied().includes(102));
     }
@@ -1336,7 +1393,7 @@ test('R1.5 low skips high and unlabelled children while all allows both', async 
 
 test('R1.6 missing approval prevents readying any children', async () => {
   const env = autoReadyEnv({ approved: false });
-  await run(env, autoReadyConfig('all'));
+  await runAutoReady(env, 'all');
   assert.equal(env.decisions()[0].action, 'merged');
   assert.deepEqual(env.readied(), []);
 });
@@ -1344,7 +1401,7 @@ test('R1.6 missing approval prevents readying any children', async () => {
 test('R1.7 children with workflow or triage labels stay untouched', async () => {
   for (const label of ['agent:ready', 'agent:in-progress', 'agent:review', 'agent:blocked', 'needs-triage']) {
     const env = autoReadyEnv({ extraLabels: [label] });
-    await run(env, autoReadyConfig('all'));
+    await runAutoReady(env, 'all');
     assert.deepEqual(env.readied().sort(), [102, 104]);
     assert.ok(!env.names('createComment').some(([, args]) => args.issue_number === 103));
   }
@@ -1352,7 +1409,7 @@ test('R1.7 children with workflow or triage labels stay untouched', async () => 
 
 test('R1.8 a 403 warning leaves the successful merge and other children unaffected', async () => {
   const env = autoReadyEnv({ rejectLabel: true });
-  await run(env, autoReadyConfig('low'));
+  await runAutoReady(env, 'low');
   assert.equal(env.decisions()[0].action, 'merged');
   assert.ok(env.messages.warnings.some((m) => /#103.*403/.test(m)));
   assert.ok(env.readied().includes(104));

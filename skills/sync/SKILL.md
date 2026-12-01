@@ -45,7 +45,7 @@ Skip when the PR has no conflicts. Otherwise:
 1. `git fetch <remote>`, check out the PR branch, `git merge <remote>/<base>`. Never rebase.
 2. Resolve each conflict using the linked issue (`Closes #<n>`) and the spec it links to decide the intent of both sides; keep both behaviours when they do not exclude each other. Stage files by name.
 3. Run every command in `checks`; all must pass.
-4. Commit the merge (`merge(<scope>): sync with <base>`, scope from `commitScope`) and push normally (`git push <remote> <branch>`). The merge gate labels a conflicting PR and its linked issue(s) `labels.blocked` and skips any PR carrying that label, so after a successful push remove `labels.blocked` from the PR and from the linked issue(s). Remove it from an issue only when nothing else blocks it (no unanswered question comment from the engine on the issue). When unsure, remove it from the PR only and tell the user.
+4. Commit the merge (`merge(<scope>): sync with <base>`, scope from `commitScope`) and push normally (`git push <remote> <branch>`). Leave `labels.blocked` on the PR and linked issues. On its next pass, the gate removes only a conflict hold it can verify.
 5. If you cannot resolve a conflict with confidence, or the checks fail and you cannot fix them inside the conflict resolution: `git merge --abort`, add `labels.blocked` to the linked issue, comment on the issue with the conflicting files and the one question a human must answer, and move on to the next PR.
 
 ## 4. Review
