@@ -1,5 +1,6 @@
 'use strict';
 
+const { checkReply } = require('./check-reply.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -55,7 +56,7 @@ async function run({ body = '', sourceRead = 'none', plan = {}, review = {}, nex
           assumptions: [], outOfScope: [], touchesUi: false, specRead: sourceRead,
         };
       case 'check':
-        return { passed: true, failures: [] };
+        return checkReply();
       case 'scan':
         return { scanned: true, hits: [] };
       case 'review':

@@ -1,5 +1,6 @@
 'use strict';
 
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
@@ -72,7 +73,7 @@ async function runIssue({ risk = 'high', qaFiles = [qaFile], devFiles = [devFile
     fix: implemented,
     'qa-fix': { ...implemented, filesChanged: qaFiles },
     commit: { ok: true, commits: ['abc test(#7): health', 'def feat(#7): health'], redConfirmed: true },
-    check: { passed: true, failures: [], head: 'a'.repeat(40) },
+    check: checkReply({ checks: args.config.checks }),
     verify: {
       ran: true, mode: 'http', head: 'a'.repeat(40), notes: '',
       steps: [{ action: 'GET /health', expected: '200', actual: '200', pass: true }],
@@ -138,7 +139,7 @@ test('S1 full low- and high-risk runs use explicit stage models', async () => {
       risk,
       replies: {
         branch: { baseConflict: true, conflictFiles: [devFile] },
-        check: () => ++checks === 1 ? { passed: false, failures: [{ check: 'test', output: 'failed' }] } : {},
+        check: () => ++checks === 1 ? checkReply({ failures: [{ check: 'test', output: 'failed' }] }) : {},
       },
     });
     assert.equal(run.entry.status, 'pr', run.entry.reason);
@@ -254,9 +255,9 @@ async function runCheckRound(testStillFails) {
         const testFails = ++runs === 1 || testStillFails;
         const results = promptedChecks(prompt).map((name) => {
           const failed = name === 'test' && testFails;
-          return { name, exitCode: failed ? 1 : 0, timedOut: false, outputTail: failed ? 'test failure' : '' };
+          return { name, command: checks.find((check) => check.name === name).run, exitCode: failed ? 1 : 0, timedOut: false, outputTail: failed ? 'test failure' : '' };
         });
-        return { ok: true, passed: results.every(({ exitCode }) => exitCode === 0), checks: results };
+        return { ok: true, passed: results.every(({ exitCode }) => exitCode === 0), checks: results, head: 'a'.repeat(40) };
       },
     },
   });

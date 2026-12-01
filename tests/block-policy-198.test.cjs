@@ -17,6 +17,7 @@
 // P11 Successful Ship after retryCount 1 resets the marker to <!-- devflow-retry count=0 -->.
 // P12 A skipped retry: entry's Next is "nothing (autopilot retries)".
 
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -79,7 +80,7 @@ async function runIssue({ body = '', labels = ['risk:high'], config = {}, replie
     fix: implemented,
     'qa-fix': { ...implemented, filesChanged: [qaFile] },
     commit: { ok: true, commits: ['abc test(#7): health', 'def feat(#7): health'], redConfirmed: true },
-    check: { passed: true, failures: [], head: 'a'.repeat(40) },
+    check: checkReply(),
     verify: { ran: true, mode: 'http', head: 'a'.repeat(40), steps: [], notes: '' },
     'changed-files': { ok: true, files: [devFile] },
     scan: { scanned: true, hits: [], changedFiles: [devFile] },

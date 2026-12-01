@@ -353,7 +353,7 @@ test('SA1 Doctor checks deployed review parity before the first split-base revie
 test('SA7 isolated lookup shares the engine parent exclusions and pins the selected branch', async () => {
   const fixture = read('tests/engine.test.cjs').split(/^test\(/m)[0];
   const { run, BASE } = new Function('require', '__dirname', `${fixture}\nreturn { run, BASE };`)(require, __dirname);
-  const parent = { issue: 19, prNumber: 70, branch: 'fix/19-parent', inRun: false };
+  const parent = { issue: 19, prNumber: 70, branch: 'fix/19-parent', headRepo: 'o/r', risk: 'low', inRun: false };
   const args = { ...BASE, config: { ...BASE.config, baseBranch: 'integration' }, issues: [21], isolated: true };
   const plan = await run({ ...args, planIsolated: true }, { parents: [parent] });
   const unavailable = await run({ ...args, planIsolated: true }, { agentResult: () => null });

@@ -2,6 +2,7 @@
 // #189: flow blockers found on the first autopilot run (sandbox epic #5): absolute paths from agents, a chain running on
 // a dirty tree, reruns colliding with an empty kept branch, lanes sharing one local database, 25-minute ticks, and a
 // wrong lane note.
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -129,7 +130,7 @@ async function engine(args, opts = {}) {
     if (l.startsWith('qa')) return { status: 'done', tests: [{ rowId: 'T1.1', test: 't' }], filesChanged: ['tests/t.py'], questions: [], specRead: '#5', epicRead: true };
     if (l.startsWith('commit')) return { ok: true, commits: ['t1 test(#1): x', 'c1 feat(#1): x'], redConfirmed: true };
     if (l.startsWith('implement') || l.startsWith('fix')) return { status: 'done', summary: 's', commits: [], filesChanged: ['src/x.py'], assumptions: [], outOfScope: [], touchesUi: false, specRead: '#5', epicRead: true, questions: [] };
-    if (l.startsWith('check')) return { passed: true, failures: [] };
+    if (l.startsWith('check')) return checkReply();
     if (l.startsWith('scan')) return { scanned: true, hits: [], changedFiles: ['src/x.py'], files: ['src/x.py'] };
     if (l.startsWith('review')) return { issueRead: true, epicRead: true, verdict: 'pass', findings: [] };
     if (l.startsWith('ship')) return { ok: true, prNumber: 100 + n, url: 'u' + n };

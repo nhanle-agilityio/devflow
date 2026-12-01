@@ -1,6 +1,7 @@
 'use strict';
 // Runs workflows/next-task-engine.js against stub agents: every stage returns a canned result, so the
 // engine's own decisions (stacking, claims, ownership, blocking, notes) are tested without GitHub or a model.
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -42,6 +43,7 @@ async function run(args, opts = {}) {
       const issueLabels = opts.claimLabels !== undefined ? pick(opts.claimLabels, n) : opts.selectLabels ? opts.selectLabels(n) : opts.labels || [];
       return {
         issueOpen: true, issueLabels, lastBlockedAt: null, additionalCloses: [],
+        prBase: args.config.baseBranch, carriedRisk: { risk: 'low' },
         claims: [{ commentId: 10 + n, claimId: args.claimId, createdAt: '2026-01-01T00:00:05Z' }],
         ...(opts.resumeBranch ? { prState: 'open', prLabels: [] } : {}),
         ...pick(opts.shipRead, n),
@@ -94,12 +96,9 @@ async function run(args, opts = {}) {
     }
     if (l.startsWith('check')) {
       checkCalls[n] = (checkCalls[n] || 0) + 1;
-      if (opts.checkFail) {
-        const f = opts.checkFail(n, checkCalls[n]);
-        if (f) return { passed: false, failures: f };
-      }
-      if (opts.checkFirstFails && checkCalls[n] === 1) return { passed: false, failures: [{ check: 'test', output: 'boom' }] };
-      return { passed: true, failures: [], head: checkHead };
+      const failures = opts.checkFail?.(n, checkCalls[n]) ||
+        (opts.checkFirstFails && checkCalls[n] === 1 ? [{ check: 'test', output: 'boom' }] : []);
+      return checkReply({ checks: args.config.checks, prompt, failures, head: checkHead });
     }
     if (l.startsWith('verify')) return Object.assign({ ran: true, mode: 'http', steps: [], notes: '', head: checkHead }, pick(opts.verify, n) || {});
     // The scan agent runs bin/devflow-scan and returns its hits; the stub scans opts.diff with the same helpers.

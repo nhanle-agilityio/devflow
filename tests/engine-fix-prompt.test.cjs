@@ -1,6 +1,7 @@
 'use strict';
 // #57: the fix and review prompts of an issue with a spec path (or no spec at all) behave as in 2.9.0:
 // the base ref is interpolated, nothing reads the epic. Own file: tests/engine.test.cjs is QA-owned.
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -29,7 +30,7 @@ async function run(body, specRead) {
       case 'plan': return { status: 'ready', plan: 'P', questions: [], qaFiles: [], devFiles: ['src/x.py'], specRead, acceptanceCriteria: 0, httpOrE2eRows: false };
       case 'implement':
       case 'fix': return { status: 'done', summary: 's', commits: ['a b'], filesChanged: ['src/x.py'], assumptions: [], outOfScope: [], touchesUi: false, specRead };
-      case 'check': return ++checks === 1 ? { passed: false, failures: [{ check: 'test', output: 'boom' }] } : { passed: true, failures: [] };
+      case 'check': return ++checks === 1 ? checkReply({ failures: [{ check: 'test', output: 'boom' }] }) : checkReply();
       case 'scan': return { scanned: true, hits: [] };
       case 'review': return { issueRead: true, verdict: 'pass', findings: [] };
       case 'ship': return { ok: true, prNumber: 101, url: 'u' };

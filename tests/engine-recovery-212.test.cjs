@@ -36,12 +36,12 @@ async function run({ issues = [issue(7)], config = {}, chain = false, replies = 
     branch: ({ number, task }) => ({ ok: true, branch: task.resumeBranch || 'feat/' + number + '-task', head: a }),
     plan: { status: 'ready', plan: 'Update behavior', qaFiles: [], devFiles: ['src.js'], questions: [], acceptanceCriteria: 0 },
     implement: implementation,
-    check: { ok: true, passed: true, head: a },
+    check: () => checkResult([{ name: 'test', run: 'make test' }], 0),
     fix: implementation,
     'changed-files': { files: ['src.js'] },
     scan: { scanned: true, hits: [], changedFiles: ['src.js'] },
     review: pass,
-    'claim check': ({ task }) => ({ issueOpen: true, issueLabels: task.labels, claims: [ownClaim], lastBlockedAt: null, prState: 'open', prLabels: ['devflow'] }),
+    'claim check': ({ task }) => ({ issueOpen: true, issueLabels: task.labels, claims: [ownClaim], lastBlockedAt: null, prState: 'open', prLabels: ['devflow'], prBase: 'trunk', carriedRisk: { risk: 'low' } }),
     ship: ({ number, task }) => ({ ok: true, prNumber: task.resumePrNumber || number + 100, url: 'pr/' + (task.resumePrNumber || number + 100) }),
     blocked: { ok: true },
     'release check': { claimPresent: false },
@@ -79,9 +79,9 @@ async function run({ issues = [issue(7)], config = {}, chain = false, replies = 
 }
 
 const positions = ({ prompt }) => /--only['"]? ['"]?(\d+(?:,\d+)*)/.exec(prompt)?.[1].split(',').map(Number);
-const checkResult = (names, failure, outputTail = '') => ({
-  ok: true, passed: failure === 0, head: a,
-  checks: names.map((name, index) => ({ name, command: name, exitCode: index + 1 === failure ? 1 : 0, timedOut: false,
+const checkResult = (checks, failure, outputTail = '', head = a) => ({
+  ok: true, passed: failure === 0, head,
+  checks: checks.map(({ name, run }, index) => ({ name, command: run, exitCode: index + 1 === failure ? 1 : 0, timedOut: false,
     durationMs: 1, outputTail: index + 1 === failure ? outputTail : '' })),
 });
 const payload = ({ prompt }) => JSON.parse(prompt.split("<<'DEVFLOW_PR_JSON'\n")[1].split('\nDEVFLOW_PR_JSON')[0]);
@@ -99,7 +99,7 @@ test('EN-T1 rebuilds before retrying a failed check, even with duplicate names',
         if (pos === 1) artifact = source;
         return pos === 2 && artifact !== 'fixed';
       });
-      return checkResult(selected.map((pos) => checks[pos - 1].name), failures.indexOf(true) + 1, 'artifact is stale');
+      return checkResult(selected.map((pos) => checks[pos - 1]), failures.indexOf(true) + 1, 'artifact is stale');
     },
     fix() { source = 'fixed'; return implementation; },
   } });
@@ -113,7 +113,7 @@ test('EN-T2 routes assertion text to Fix and explicit runner requirements to Blo
   for (const output of outputs) {
     let checks = 0;
     results.push(await run({ replies: {
-      check: () => checkResult(['test'], checks++ ? 0 : 1, output),
+      check: () => checkResult([{ name: 'test', run: 'make test' }], checks++ ? 0 : 1, output),
     } }));
   }
   const permission = await run({ replies: {
@@ -388,7 +388,7 @@ test('EN-T11 verifies the checked commit after review fixes and reuses evidence 
     const result = await run({ issues: [issue(7, { body: httpBody })], config: {
       verify: { modes: ['http'], devServer: { run: 'make serve', url: 'http://localhost:8080' } },
     }, replies: {
-      check: () => ({ ok: true, passed: true, head }),
+      check: () => checkResult([{ name: 'test', run: 'make test' }], 0, '', head),
       verify: () => head === b && mode === 'unavailable'
         ? { ran: false, mode: 'http', steps: [], notes: 'server unavailable at B', head }
         : { ran: true, mode: 'http', steps: [{ action: 'GET health', expected: '200', actual: '200 at ' + head[0], pass: true }], notes: '', head },
@@ -411,4 +411,149 @@ test('EN-T11 verifies the checked commit after review fixes and reuses evidence 
   assert.doesNotMatch(payload(unavailable.stage('ship')[0]).verification, /200 at a/);
   assert.equal(noop.stage('verify').length, 1);
   assert.match(payload(noop.stage('ship')[0]).verification, /200 at a/);
+});
+
+test('EN6 rechecks carried risk and keeps the original lane base when resuming alone', async () => {
+  const base = 'feat/6-parent';
+  for (const [carriedRisk, expected] of [
+    [{ risk: 'high', source: 'parent issue #6 is risk:high' }, 'high'],
+    [{ risk: 'low' }, 'low'],
+    [undefined, 'high'],
+  ]) {
+    const result = await run({ issues: [issue(7, resumed)], replies: {
+      'claim check': { issueOpen: true, issueLabels: ['risk:low'], claims: [ownClaim], lastBlockedAt: null,
+        prState: 'open', prLabels: ['devflow', 'risk:low'], prBase: base, carriedRisk },
+    } });
+    assert.match(result.stage('select issues')[0].prompt, /resume.*PR base branch.*Stacked on/i);
+    assert.match(result.stage('claim check')[0].prompt, /Stacked on.*carriedRisk/);
+    const ship = result.stage('ship')[0];
+    assert.match(ship.prompt, /intended base is feat\/6-parent/);
+    assert.equal(result.report[0].risk, expected);
+    if (expected === 'high') {
+      assert.match(payload(ship).riskLine, carriedRisk ? /parent issue #6/ : /PR #47/);
+      assert.match(ship.prompt, /Remove "risk:low" from the PR/);
+    }
+  }
+
+  const integrated = await run({ issues: [issue(7, resumed)], replies: {
+    'claim check': { issueOpen: true, issueLabels: ['risk:low'], claims: [ownClaim], lastBlockedAt: null,
+      prState: 'open', prLabels: ['devflow', 'risk:low'], prBase: 'trunk',
+      carriedRisk: { risk: 'high', source: 'recorded parent PR #46 has unknown issue risk' } },
+  } });
+  assert.equal(integrated.report[0].risk, 'high');
+  assert.match(payload(integrated.stage('ship')[0]).riskLine, /PR #46/);
+  assert.match(integrated.stage('ship')[0].prompt, /"merged into this branch at" or "integrated into this branch"[^\n]*keep every recorded parent/);
+
+  const result = await run({
+    issues: [issue(7, { dependsOn: [3], parents: [parent(3)] })],
+    replies: { 'claim check': { issueOpen: true, issueLabels: ['risk:low'], claims: [ownClaim], lastBlockedAt: null,
+      carriedRisk: { risk: 'high', source: 'parent issue #3 is now risk:high' } } },
+  });
+  assert.match(result.stage('claim check')[0].prompt, /PR #103/);
+  assert.equal(result.report[0].risk, 'high');
+  assert.match(payload(result.stage('ship')[0]).riskLine, /#3/);
+});
+
+test('EN6 emits the inherited stack metadata the gate reads on a later resume', async () => {
+  const result = await run({
+    issues: [issue(7, { dependsOn: [3, 4], parents: [parent(3), parent(4)] })],
+    replies: { integrate: { ok: true, integrationSha: a, merged: [] } },
+  });
+  assert.match(payload(result.stage('ship')[0]).stackLine,
+    /^Stacked on #103 \(feat\/parent-3\) and #104 \(feat\/parent-4\); merged into this branch at [a-f0-9]{40}\./);
+});
+
+test('EN1 requires passing evidence for every configured position and a valid checked SHA', async () => {
+  const checks = [{ name: 'test', run: 'build' }, { name: 'test', run: 'test artifact' }];
+  const result = checkResult(checks, 0);
+  for (const check of [
+    { ok: true, passed: true, head: a },
+    { ...result, head: undefined },
+    { ...result, head: 'HEAD' },
+    { ...result, checks: result.checks.slice(0, 1) },
+    { ...result, checks: result.checks.slice().reverse() },
+    { ...result, checks: [{ ...result.checks[0], timedOut: undefined }, result.checks[1]] },
+  ]) {
+    const runResult = await run({ config: { checks }, replies: { check } });
+    assert.equal(runResult.stage('ship').length, 0, JSON.stringify(check));
+  }
+  const good = await run({ config: { checks }, replies: { check: result } });
+  assert.equal(good.report[0].status, 'pr');
+  assert.match(good.stage('ship')[0].prompt, new RegExp('--head ' + a));
+});
+
+test('EN7 rechecks the original PR and issue before cleaning up a missing resumed branch', async () => {
+  const open = { issueOpen: true, issueLabels: ['risk:low'], claims: [ownClaim], lastBlockedAt: null, prState: 'open', prLabels: [] };
+  for (const state of [
+    { ...open, prState: 'merged' },
+    { ...open, issueOpen: false },
+    { ...open, claims: [] },
+    null,
+    () => { throw readFailure; },
+    open,
+  ]) {
+    const result = await run({ issues: [issue(7, resumed)], replies: {
+      branch: { ok: false, error: 'Branch does not exist: feat/7-original' },
+      'claim check': state,
+    } });
+    assert.match(result.stage('claim check')[0].prompt, /PR #47/);
+    assert.equal(result.stage('ship').length, 0);
+    assert.equal(result.stage('blocked').length, 0);
+    assert.equal(result.stage('release check').length, state === open ? 1 : 0);
+    if (state === null || typeof state === 'function') {
+      assert.match(result.stage('retreat')[0].prompt, /park --issue 7 --stage Branch/);
+      assert.doesNotMatch(result.stage('retreat')[0].prompt, /issue_write|agent:ready/);
+    } else if (state !== open) {
+      assert.equal(result.stage('retreat').length, 0);
+    }
+  }
+});
+
+test('EN3 Park identifies the invocation after a crash and rejects an unrelated merge after a stale start', (t) => {
+  const cwd = fixture(t);
+  git(cwd, 'branch', 'incoming');
+  git(cwd, 'switch', 'incoming');
+  fs.writeFileSync(path.join(cwd, 'src.js'), 'theirs\n');
+  git(cwd, 'commit', '-am', 'theirs');
+  git(cwd, 'switch', '-c', 'feat/7-task', 'trunk');
+  fs.writeFileSync(path.join(cwd, 'src.js'), 'ours\n');
+  git(cwd, 'commit', '-am', 'ours');
+
+  const shim = fs.mkdtempSync(path.join(os.tmpdir(), 'devflow-git-shim-'));
+  t.after(() => fs.rmSync(shim, { recursive: true, force: true }));
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(shim, 'git'), '#!/bin/sh\n' +
+    'for arg do\n' +
+    '  if [ "$arg" = merge ]; then\n' +
+    '    if [ "$MERGE_MODE" = manual ]; then exec "$REAL_GIT" merge --no-edit incoming; fi\n' +
+    '    if [ "$MERGE_MODE" = after ]; then "$REAL_GIT" "$@"; fi\n' +
+    '    kill -KILL "$PPID"\n' +
+    '    exit 1\n' +
+    '  fi\n' +
+    'done\n' +
+    'exec "$REAL_GIT" "$@"\n', { mode: 0o755 });
+  const runMerge = (mode) => spawnSync(process.execPath, [runner, 'merge', '--issue', '7', '--ref', 'incoming'], {
+    cwd, encoding: 'utf8',
+    env: { ...process.env, REAL_GIT: realGit, PATH: shim + path.delimiter + process.env.PATH, MERGE_MODE: mode },
+  });
+
+  const unowned = runMerge('manual');
+  assert.equal(JSON.parse(unowned.stdout).ok, false, 'the runner cannot claim an active merge without its marker');
+  assert.equal(command(cwd, 'park', '--issue', '7', '--stage', 'Setup').ok, false);
+  git(cwd, 'merge', '--abort');
+
+  assert.equal(runMerge('before').signal, 'SIGKILL');
+  assert.equal(spawnSync('git', ['merge', '--no-edit', 'incoming'], { cwd }).status, 1);
+  const parked = command(cwd, 'park', '--issue', '7', '--stage', 'Setup');
+  assert.equal(parked.ok, false, 'a manual merge of the same target has no invocation proof');
+  assert.match(git(cwd, 'rev-parse', 'MERGE_HEAD'), /^[0-9a-f]+$/);
+  git(cwd, 'merge', '--abort');
+
+  assert.equal(runMerge('after').signal, 'SIGKILL');
+  assert.match(git(cwd, 'rev-parse', 'MERGE_HEAD'), /^[0-9a-f]+$/);
+  fs.writeFileSync(path.join(cwd, 'src.js'), 'partial resolution\n');
+  const recovered = command(cwd, 'park', '--issue', '7', '--stage', 'Setup');
+  assert.equal(recovered.ok, true, recovered.error);
+  assert.equal(fs.readFileSync(path.join(recovered.recoveryPath, 'files/src.js'), 'utf8'), 'partial resolution\n');
+  assert.equal(git(cwd, 'status', '--porcelain'), '');
 });

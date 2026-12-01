@@ -1,5 +1,6 @@
 'use strict';
 // #105 T4 review fixes: decided options reach later agents as answers; decisions:review on a new PR. Same harness as engine-decide.test.cjs.
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -84,8 +85,8 @@ async function run(args, opts = {}) {
     if (l.startsWith('implement') || l.startsWith('fix')) return { status: 'done', summary: 's', commits: ['a b'], filesChanged: ['src/x.js'], assumptions: [], outOfScope: [], touchesUi: false, specRead: 'docs/specs/a.md', questions: [] };
     if (l.startsWith('check')) {
       const c = calls.filter((x) => x.l.startsWith('check')).length;
-      if (opts.checkFirstFails && c === 1) return { passed: false, failures: [{ check: 'test', output: 'boom' }] };
-      return { passed: true, failures: [] };
+      if (opts.checkFirstFails && c === 1) return checkReply({ failures: [{ check: 'test', output: 'boom' }] });
+      return checkReply();
     }
     if (l.startsWith('verify')) return { ran: true, mode: 'http', steps: [], notes: '', head: 'a'.repeat(40) };
     if (l.startsWith('scan')) return { scanned: true, hits: [], changedFiles: changed, files: changed };

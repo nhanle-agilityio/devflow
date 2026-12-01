@@ -1,5 +1,6 @@
 'use strict';
 
+const { checkReply } = require('./check-reply.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -136,8 +137,8 @@ async function run({ question, redOutput, missingEnv = false, chain = false, nex
     }
     if (stage === 'check') {
       if (n === 1 && missingEnv) return { ok: false, error: 'Required environment probe failed', requirement: { code: 'ENOENT', detail: SECRET_OUTPUT } };
-      if (n === 1 && redOutput) return { passed: false, failures: [{ check: 'test', output: redOutput }] };
-      return { passed: true, failures: [] };
+      if (n === 1 && redOutput) return checkReply({ failures: [{ check: 'test', output: redOutput }] });
+      return checkReply();
     }
     if (stage === 'scan') return { scanned: true, hits: [], changedFiles: files, files };
     if (stage === 'review') return { issueRead: true, verdict: 'pass', findings: [] };
