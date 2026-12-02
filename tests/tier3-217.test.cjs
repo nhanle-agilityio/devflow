@@ -1195,6 +1195,106 @@ else {
   assert.match(dispatch, /lock acquire --name autopilot-dispatch[\s\S]*?recheck[\s\S]*?lane launch[\s\S]*?lock release --name autopilot-dispatch/i);
 });
 
+// A claude whose --bg ignores --session-id (Claude Code 2.1.327): it picks its own session, lists it with its own
+// startedAt, and prints `backgrounded · <short id> · <name>`. FAKE_FORMAT=plain prints something unparseable;
+// a `lag` file keeps the new session out of the listing.
+function backgroundFixture(t) {
+  const repo = laneFixture(t);
+  const listing = path.join(repo.dir, 'agents.json');
+  const launches = path.join(repo.dir, 'launches');
+  const lag = path.join(repo.dir, 'lag');
+  fs.writeFileSync(listing, '[]');
+  fs.writeFileSync(path.join(repo.dir, 'claude'), `#!${process.execPath}
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const args = process.argv.slice(2);
+if (args[0] === 'agents') { console.log(fs.readFileSync(${JSON.stringify(listing)}, 'utf8')); process.exit(0); }
+const name = args[args.indexOf('--name') + 1];
+const id = randomUUID();
+fs.appendFileSync(${JSON.stringify(launches)}, name + ' ' + id + '\\n');
+if (!fs.existsSync(${JSON.stringify(lag)})) {
+  const sessions = JSON.parse(fs.readFileSync(${JSON.stringify(listing)}, 'utf8'));
+  sessions.push({ id: id.slice(0, 8), sessionId: id, cwd: process.cwd(), name, state: 'working', startedAt: Date.now() });
+  fs.writeFileSync(${JSON.stringify(listing)}, JSON.stringify(sessions));
+}
+console.error('warning: --bg manages the session id; ignoring --session-id');
+console.log(process.env.FAKE_FORMAT === 'plain' ? 'started' : 'backgrounded \\u00b7 ' + id.slice(0, 8) + ' \\u00b7 ' + name);
+`, { mode: 0o755 });
+  const env = { ...process.env, PATH: repo.dir + path.delimiter + process.env.PATH };
+  const call = (...args) => repo.invoke(repo.cwd, args, { env: { ...env, ...(t.format ? { FAKE_FORMAT: t.format } : {}) } });
+  const lease = call('lock', 'acquire', '--name', 'autopilot-dispatch', '--wait', '0', '--owner-pid', String(process.pid));
+  assert.equal(lease.acquired, true);
+  const pendingRef = 'refs/devflow/autopilot/pending-lane';
+  return {
+    ...repo,
+    lag,
+    pendingRef,
+    listed: () => JSON.parse(fs.readFileSync(listing, 'utf8')),
+    list: (sessions) => fs.writeFileSync(listing, JSON.stringify(sessions)),
+    launched: () => (fs.existsSync(launches) ? fs.readFileSync(launches, 'utf8').trim().split('\n') : []),
+    pending: () => {
+      try {
+        return repo.git('cat-file', 'blob', repo.git('rev-parse', '--verify', '--quiet', pendingRef));
+      } catch {
+        return '';
+      }
+    },
+    start: (lane, issue, maxLanes = 3) => call('lane', 'launch', '--token', lease.token,
+      '--lane', String(lane), '--issues', String(issue), '--max-lanes', String(maxLanes)),
+  };
+}
+
+test('R9 a lane started by a claude that ignores --session-id clears its reservation and returns the real session id', (t) => {
+  const fx = backgroundFixture(t);
+  const first = fx.start(1, 11);
+  assert.equal(first.launched, true, first.error);
+  const [real] = fx.listed();
+  assert.equal(first.sessionId, real.sessionId, 'the result carries the session claude created, not the reserved id');
+  assert.equal(fx.pending(), real.sessionId, 'the reservation now names the real session');
+  const second = fx.start(2, 22);
+  assert.equal(second.launched, true, second.reason ?? second.error);
+  assert.equal(fx.listed().length, 2);
+  assert.equal(second.sessionId, fx.listed()[1].sessionId);
+});
+
+test('R9 an unparseable launch output still clears by lane name once the session started after the reservation', (t) => {
+  const fx = backgroundFixture(t);
+  t.format = 'plain';
+  fs.writeFileSync(fx.lag, '');
+  const first = fx.start(1, 11);
+  assert.equal(first.launched, true, first.error);
+  const reserved = fx.pending();
+  assert.ok(reserved);
+  const waiting = fx.start(1, 11);
+  assert.equal(waiting.launched, false);
+  assert.match(waiting.reason, /Waiting for reserved lane/);
+  assert.equal(fx.launched().length, 1, 'never a second launch into the same lane while the reservation is open');
+
+  const base = { cwd: fx.cwd, name: 'devflow-lane-1', state: 'working' };
+  fx.list([{ ...base, id: 'old00000', sessionId: 'old00000-0', startedAt: 1 }]);
+  assert.match(fx.start(1, 11).reason, /Waiting for reserved lane/, 'a session that started before the reservation does not clear it');
+  fx.list([{ ...base, name: 'devflow-lane-2', id: 'other000', sessionId: 'other000-0', startedAt: Date.now() + 60000 }]);
+  assert.match(fx.start(1, 11).reason, /Waiting for reserved lane/, 'a different lane name does not clear it');
+  assert.equal(fx.pending(), reserved);
+
+  fs.rmSync(fx.lag);
+  fx.list([{ ...base, id: 'new00000', sessionId: 'new00000-0', startedAt: Date.now() }]);
+  const again = fx.start(2, 22);
+  assert.equal(again.launched, true, again.reason ?? again.error);
+  assert.equal(fx.launched().length, 2);
+});
+
+test('R9 quick launches in a row at --max-lanes 3 never exceed three lanes', (t) => {
+  const fx = backgroundFixture(t);
+  const started = [1, 2, 3].map((lane) => fx.start(lane, 10 + lane));
+  assert.deepEqual(started.map((result) => result.launched), [true, true, true], JSON.stringify(started));
+  assert.equal(new Set(started.map((result) => result.sessionId)).size, 3);
+  const fourth = fx.start(4, 14);
+  assert.equal(fourth.launched, false);
+  assert.match(fourth.reason, /capacity is full/);
+  assert.equal(fx.launched().length, 3);
+});
+
 test('R8 worktree setup is documented as repeatable on each effective checkout', () => {
   const schema = JSON.parse(fs.readFileSync(path.join(root, 'skills/init/templates/devflow.schema.json'), 'utf8'));
   const design = fs.readFileSync(path.join(root, 'DESIGN.md'), 'utf8');
