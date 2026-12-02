@@ -1197,10 +1197,11 @@ else {
 
 // A claude whose --bg ignores --session-id (Claude Code 2.1.327): it picks its own session, lists it with its own
 // startedAt, and prints `backgrounded · <short id> · <name>`. FAKE_FORMAT=plain prints something unparseable;
-// a `lag` file keeps the new session out of the listing.
+// a `lag` file keeps the new session out of the listing. `agents --json --all` prints `agents-all.json` when it exists.
 function backgroundFixture(t) {
   const repo = laneFixture(t);
   const listing = path.join(repo.dir, 'agents.json');
+  const allListing = path.join(repo.dir, 'agents-all.json');
   const launches = path.join(repo.dir, 'launches');
   const lag = path.join(repo.dir, 'lag');
   fs.writeFileSync(listing, '[]');
@@ -1208,7 +1209,11 @@ function backgroundFixture(t) {
 const fs = require('node:fs');
 const { randomUUID } = require('node:crypto');
 const args = process.argv.slice(2);
-if (args[0] === 'agents') { console.log(fs.readFileSync(${JSON.stringify(listing)}, 'utf8')); process.exit(0); }
+if (args[0] === 'agents') {
+  const all = args.includes('--all') && fs.existsSync(${JSON.stringify(allListing)});
+  console.log(fs.readFileSync(all ? ${JSON.stringify(allListing)} : ${JSON.stringify(listing)}, 'utf8'));
+  process.exit(0);
+}
 const name = args[args.indexOf('--name') + 1];
 const id = randomUUID();
 fs.appendFileSync(${JSON.stringify(launches)}, name + ' ' + id + '\\n');
@@ -1231,6 +1236,9 @@ console.log(process.env.FAKE_FORMAT === 'plain' ? 'started' : 'backgrounded \\u0
     pendingRef,
     listed: () => JSON.parse(fs.readFileSync(listing, 'utf8')),
     list: (sessions) => fs.writeFileSync(listing, JSON.stringify(sessions)),
+    listAll: (sessions) => fs.writeFileSync(allListing, JSON.stringify(sessions)),
+    reserve: (content) => repo.git('update-ref', pendingRef,
+      execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: repo.cwd, input: content, encoding: 'utf8' }).trim()),
     launched: () => (fs.existsSync(launches) ? fs.readFileSync(launches, 'utf8').trim().split('\n') : []),
     pending: () => {
       try {
@@ -1251,7 +1259,8 @@ test('R9 a lane started by a claude that ignores --session-id clears its reserva
   const [real] = fx.listed();
   assert.equal(first.sessionId, real.sessionId, 'the result carries the session claude created, not the reserved id');
   assert.equal(first.sessionConfirmed, true);
-  assert.equal(fx.pending(), real.sessionId, 'the reservation now names the real session');
+  assert.match(fx.pending(), new RegExp(`^${real.sessionId} \\d+ 1$`),
+    'the reservation names the real session and keeps its reservation time and lane');
   const second = fx.start(2, 22);
   assert.equal(second.launched, true, second.reason ?? second.error);
   assert.equal(fx.listed().length, 2);
@@ -1282,6 +1291,27 @@ test('R9 an unparseable launch output still clears by lane name once the session
   fx.list([{ ...base, id: 'new00000', sessionId: 'new00000-0', startedAt: Date.now() }]);
   const again = fx.start(2, 22);
   assert.equal(again.launched, true, again.reason ?? again.error);
+  assert.equal(fx.launched().length, 2);
+});
+
+test('R9 a bare-id reservation left by an older helper does not block the next launch', (t) => {
+  const fx = backgroundFixture(t);
+  fx.reserve('5b0c1c7e-0000-4000-8000-000000000000');
+  const result = fx.start(1, 11);
+  assert.equal(result.launched, true, result.reason ?? result.error);
+  assert.equal(fx.launched().length, 1);
+});
+
+test('R9 a lane that finished and left the default listing still clears its reservation', (t) => {
+  const fx = backgroundFixture(t);
+  const first = fx.start(1, 11);
+  assert.equal(first.launched, true, first.error);
+  const [real] = fx.listed();
+  fx.list([]);
+  assert.match(fx.start(2, 22).reason, /Waiting for reserved lane/, 'a session missing from every listing keeps the reservation');
+  fx.listAll([{ ...real, state: 'done' }]);
+  const second = fx.start(2, 22);
+  assert.equal(second.launched, true, second.reason ?? second.error);
   assert.equal(fx.launched().length, 2);
 });
 
