@@ -4,6 +4,16 @@ All notable changes to devflow. Format follows [Keep a Changelog](https://keepac
 
 ## [Unreleased]
 
+## [3.7.1] - 2026-12-02
+
+Autopilot starts every lane again: a lane launch no longer leaves a reservation behind that blocks the next one.
+
+### Fixed
+- `devflow-run lane launch` no longer strands `refs/devflow/autopilot/pending-lane`. `claude --bg` ignores `--session-id`, so the reserved ID never appeared in the session listing and every later launch waited forever. The helper now records the real session ID printed by `claude --bg` and returns it, and a listed `devflow-lane-<n>` session that started after the reservation also clears it. A lane that finished and left the default listing clears it through `claude agents --json --all`, and a stranded reservation left by an earlier version no longer needs a manual `git update-ref -d`. (#221)
+
+### Upgrade
+- Update the plugin to 3.7.1 and run `/devflow:doctor --fix` to move the helper rules to 3.7.1; nothing else changes (no template, schema, config key or reusable workflow input). A `refs/devflow/autopilot/pending-lane` left by 3.7.0 clears on the next lane launch. Restart a running `/devflow:autopilot` loop.
+
 ## [3.7.0] - 2026-12-01
 
 Unattended runs stop stalling: the merge gate merges eligible `risk:low` PRs again, review verdicts always arrive and match the current head and base, and stranded issues, lanes and locks recover on their own. Includes the unreleased 3.6.0 fixes.
