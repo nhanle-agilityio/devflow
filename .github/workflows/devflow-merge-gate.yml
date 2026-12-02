@@ -17,7 +17,7 @@ on:
   workflow_call:
     inputs:
       devflow-ref:
-        description: "The devflow tag (e.g. v3.7.0) or commit from which to read the gate script"
+        description: "The devflow tag (e.g. v3.7.1) or commit from which to read the gate script"
         required: true
         type: string
     secrets:
