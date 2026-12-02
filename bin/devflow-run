@@ -293,8 +293,8 @@ function runWorktree([action, ...args]) {
   return { ok: true, launched: true, output: result.stdout.trim() };
 }
 
-function claudeSessions() {
-  const listing = JSON.parse(execFileSync('claude', ['agents', '--json'], { encoding: 'utf8', timeout: 15000 }));
+function claudeSessions(extra = []) {
+  const listing = JSON.parse(execFileSync('claude', ['agents', '--json', ...extra], { encoding: 'utf8', timeout: 15000 }));
   if (!Array.isArray(listing) || listing.some((entry) => !path.isAbsolute(entry?.cwd ?? '') ||
       ![entry.sessionId, entry.id].some((id) => typeof id === 'string' && id.length))) {
     throw new Error('Cannot verify ownership from Claude sessions');
@@ -337,18 +337,28 @@ function runLane([action, ...args]) {
   const ref = 'refs/devflow/autopilot/pending-lane';
   const pending = gitResult('rev-parse', '--verify', '--quiet', ref).stdout.trim();
   if (pending) {
-    // The blob is `<session id>` once the real session is known, else `<reserved id> <reserved at ms> <lane>`.
+    // The blob is `<session id> <reserved at ms> <lane>`, with the real session id once it is known. A bare id was
+    // written by an older helper that assumed `claude --bg` honours --session-id; it can never resolve, and its
+    // launch predates this helper, so any session it started is already counted below.
     const [id, at, reservedLane] = git('cat-file', 'blob', pending).trim().split(' ');
-    const reservedAt = Number(at);
-    // `claude --bg` may ignore --session-id, so a session of the reserved lane that started after the reservation
-    // also resolves it.
-    const named = (entry) => Number.isFinite(reservedAt) && /^[1-9]\d*$/.test(reservedLane ?? '') &&
-      entry.name === `devflow-lane-${reservedLane}` && Number.isFinite(entry.startedAt) && entry.startedAt >= reservedAt;
-    const matches = (entry) => entry.sessionId === id || (!entry.sessionId && entry.id && id.startsWith(entry.id)) ||
-      named(entry);
-    const visible = lanes.some(matches) ||
-      listing.some((entry) => matches(entry) && ['done', 'failed', 'stopped'].includes(entry.state));
-    if (!visible) return { ok: true, launched: false, reason: `Waiting for reserved lane ${id} to appear in the session listing` };
+    if (at !== undefined) {
+      const reservedAt = Number(at);
+      // `claude --bg` may ignore --session-id, so a session of the reserved lane that started after the reservation
+      // also resolves it.
+      const named = (entry) => Number.isFinite(reservedAt) && /^[1-9]\d*$/.test(reservedLane ?? '') &&
+        entry.name === `devflow-lane-${reservedLane}` && Number.isFinite(entry.startedAt) && entry.startedAt >= reservedAt;
+      const matches = (entry) => entry.sessionId === id || (!entry.sessionId && entry.id && id.startsWith(entry.id)) ||
+        named(entry);
+      const ended = (sessions) => sessions.some((entry) => matches(entry) && ['done', 'failed', 'stopped'].includes(entry.state));
+      let visible = lanes.some(matches) || ended(listing);
+      if (!visible) {
+        // A lane that already finished can drop out of the default listing; `--all` keeps completed background sessions.
+        try {
+          visible = ended(claudeSessions(['--all']));
+        } catch { /* an older claude without --all keeps the reservation */ }
+      }
+      if (!visible) return { ok: true, launched: false, reason: `Waiting for reserved lane ${id} to appear in the session listing` };
+    }
     git('update-ref', '-d', ref, pending);
   }
   if (new Set(lanes.map((entry) => entry.sessionId || entry.id)).size >= maxLanes) {
@@ -375,7 +385,8 @@ function runLane([action, ...args]) {
 
   const blob = (content) => execFileSync('git', ['hash-object', '-w', '--stdin'], { input: content, encoding: 'utf8' }).trim();
   const reserved = randomUUID();
-  const sha = blob(`${reserved} ${Date.now()} ${options.lane}`);
+  const reservedAt = Date.now();
+  const sha = blob(`${reserved} ${reservedAt} ${options.lane}`);
   git('update-ref', ref, sha, '0'.repeat(sha.length));
   const result = startLane(options, directory, reserved);
   if (result.error || result.status !== 0) {
@@ -384,7 +395,7 @@ function runLane([action, ...args]) {
   }
   // `claude --bg` picks its own session id, so record the real one; keep the reservation when it cannot be found yet.
   const real = backgroundedSession(result.stdout, options.lane);
-  if (real) gitResult('update-ref', ref, blob(real), sha);
+  if (real) gitResult('update-ref', ref, blob(`${real} ${reservedAt} ${options.lane}`), sha);
   return { ok: true, launched: true, sessionId: real ?? reserved, sessionConfirmed: Boolean(real), output: result.stdout.trim() };
 }
 
