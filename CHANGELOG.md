@@ -4,9 +4,6 @@ All notable changes to devflow. Format follows [Keep a Changelog](https://keepac
 
 ## [Unreleased]
 
-### Fixed
-- `devflow-run lane launch` no longer strands `refs/devflow/autopilot/pending-lane`. `claude --bg` ignores `--session-id`, so the reserved ID never appeared in the session listing and every later launch waited forever. The helper now records the real session ID printed by `claude --bg` and returns it, and a listed `devflow-lane-<n>` session that started after the reservation also clears it. (#221)
-
 ## [3.7.0] - 2026-12-01
 
 Unattended runs stop stalling: the merge gate merges eligible `risk:low` PRs again, review verdicts always arrive and match the current head and base, and stranded issues, lanes and locks recover on their own. Includes the unreleased 3.6.0 fixes.
