@@ -337,8 +337,15 @@ function runLane([action, ...args]) {
   const ref = 'refs/devflow/autopilot/pending-lane';
   const pending = gitResult('rev-parse', '--verify', '--quiet', ref).stdout.trim();
   if (pending) {
-    const id = git('cat-file', 'blob', pending).trim();
-    const matches = (entry) => entry.sessionId === id || (!entry.sessionId && entry.id && id.startsWith(entry.id));
+    // The blob is `<session id>` once the real session is known, else `<reserved id> <reserved at ms> <lane>`.
+    const [id, at, reservedLane] = git('cat-file', 'blob', pending).trim().split(' ');
+    const reservedAt = Number(at);
+    // `claude --bg` may ignore --session-id, so a session of the reserved lane that started after the reservation
+    // also resolves it.
+    const named = (entry) => Number.isFinite(reservedAt) && /^[1-9]\d*$/.test(reservedLane ?? '') &&
+      entry.name === `devflow-lane-${reservedLane}` && Number.isFinite(entry.startedAt) && entry.startedAt >= reservedAt;
+    const matches = (entry) => entry.sessionId === id || (!entry.sessionId && entry.id && id.startsWith(entry.id)) ||
+      named(entry);
     const visible = lanes.some(matches) ||
       listing.some((entry) => matches(entry) && ['done', 'failed', 'stopped'].includes(entry.state));
     if (!visible) return { ok: true, launched: false, reason: `Waiting for reserved lane ${id} to appear in the session listing` };
@@ -366,15 +373,34 @@ function runLane([action, ...args]) {
     }
   }
 
-  const sessionId = randomUUID();
-  const sha = execFileSync('git', ['hash-object', '-w', '--stdin'], { input: sessionId, encoding: 'utf8' }).trim();
+  const blob = (content) => execFileSync('git', ['hash-object', '-w', '--stdin'], { input: content, encoding: 'utf8' }).trim();
+  const reserved = randomUUID();
+  const sha = blob(`${reserved} ${Date.now()} ${options.lane}`);
   git('update-ref', ref, sha, '0'.repeat(sha.length));
-  const result = startLane(options, directory, sessionId);
+  const result = startLane(options, directory, reserved);
   if (result.error || result.status !== 0) {
     if (result.status !== null || result.error?.code === 'ENOENT') git('update-ref', '-d', ref, sha);
     throw result.error || new Error(result.stderr.trim() || 'Claude lane launch failed');
   }
-  return { ok: true, launched: true, sessionId, output: result.stdout.trim() };
+  // `claude --bg` picks its own session id, so record the real one; keep the reservation when it cannot be found yet.
+  const real = backgroundedSession(result.stdout, options.lane);
+  if (real) gitResult('update-ref', ref, blob(real), sha);
+  return { ok: true, launched: true, sessionId: real ?? reserved, sessionConfirmed: Boolean(real), output: result.stdout.trim() };
+}
+
+// The full session id of the lane `claude --bg` printed as `backgrounded · <short id> · <name>`, or null.
+function backgroundedSession(output, lane) {
+  const printed = /backgrounded\s+·\s+([0-9a-f]{6,})\s+·\s+(\S+)/.exec(output);
+  if (!printed || printed[2] !== `devflow-lane-${lane}`) return null;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    if (attempt) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    try {
+      const entry = claudeSessions().find((session) => session.id === printed[1] &&
+        typeof session.sessionId === 'string' && session.sessionId.startsWith(printed[1]));
+      if (entry) return entry.sessionId;
+    } catch { /* the listing is only a hint here; the reservation still blocks until the lane is visible */ }
+  }
+  return null;
 }
 
 function gitPath(name) {

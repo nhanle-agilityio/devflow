@@ -1250,6 +1250,7 @@ test('R9 a lane started by a claude that ignores --session-id clears its reserva
   assert.equal(first.launched, true, first.error);
   const [real] = fx.listed();
   assert.equal(first.sessionId, real.sessionId, 'the result carries the session claude created, not the reserved id');
+  assert.equal(first.sessionConfirmed, true);
   assert.equal(fx.pending(), real.sessionId, 'the reservation now names the real session');
   const second = fx.start(2, 22);
   assert.equal(second.launched, true, second.reason ?? second.error);
