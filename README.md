@@ -104,7 +104,7 @@ Ship confirms that the issue is open and the run owns the claim, then pushes the
 | `autopilot.maxLanes`, `autopilot.maxAgentCallsPerTick`, `autopilot.stallHours` | Limit `/devflow:autopilot`: lanes (falls back to `dispatch.maxLanes`, then 3), agent calls per tick (default 20) and hours without activity before work counts as stalled (default 12). |
 | `branchPattern` | Name new work branches. |
 | `worktree.setup` | Run setup after checkout and integration in isolated lanes and unattended Sync. |
-| `verify.devServer` | Start the app for verification under a renewable lock by default. Acceptance uses PR evidence when no dev server is configured. |
+| `verify.devServer` | Start the app for verification under a renewable lock by default. Put `{port}` in `run` and `url` to let the lock pick a free port per run; without it, Verify returns `ran=false` naming the PID and command when another process already holds the port, and Doctor warns about that port. Acceptance uses PR evidence when no dev server is configured. |
 | `release.tagPrefix`, `changelog.fragmentsDir` | Set the tag prefix (default `v`) and optionally store one changelog fragment per issue. |
 
 See the full [config schema](skills/init/templates/devflow.schema.json) and [starter config](skills/init/templates/devflow.json).
