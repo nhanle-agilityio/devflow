@@ -448,7 +448,7 @@ test('TC7 Autopilot rearms transient preflight failures and wakes for completion
   assert.match(preflight, /approval is missing[\s\S]*?stop the autopilot loop/i);
   assert.match(loop, /every session launched or observed working during the tick/i);
   assert.match(loop, /already finished[\s\S]*?release the lock[\s\S]*?immediate/i);
-  assert.match(loop, /arm a Monitor[\s\S]*?60.120 seconds[\s\S]*?ScheduleWakeup[\s\S]*?1200.1800/i);
+  assert.match(loop, /arm a Monitor[\s\S]*?lane watch --sessions[\s\S]*?ScheduleWakeup[\s\S]*?1200.1800/i);
   assert.match(skill.split('## 4. Finish')[1], /stop the loop for this epic/i);
 });
 

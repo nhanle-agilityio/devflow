@@ -232,8 +232,7 @@ test('F11 a check with a lock makes stage prompts use devflow-run check and forb
 test('F12 the autopilot loop wakes on lane changes with a Monitor and keeps a long fallback', () => {
   const loop = read('skills/autopilot/SKILL.md').split('## 3. Loop')[1].split('## 4.')[0];
   assert.match(loop, /Monitor/);
-  assert.match(loop, /claude agents --json/);
-  assert.match(loop, /60.120 seconds/);
+  assert.match(loop, /lane watch --sessions/); // #232: the helper polls `claude agents --json`, not the skill
   assert.match(loop, /ScheduleWakeup/);
   assert.match(loop, /1200.1800/);
 });
