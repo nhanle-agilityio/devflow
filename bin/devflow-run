@@ -19,7 +19,7 @@
 //        devflow-run lock release|renew --name <name> --token <token>
 //        devflow-run lock serve|stop --name verify --token <token>
 //        devflow-run park --issue <n> --stage <stage>   (stashes uncommitted work as "devflow #<n> blocked at <stage>")
-//        devflow-run job start check|commit [args...]   (stdin is forwarded; prints {"ok":true,"job":"<id>"} at once)
+//        devflow-run job start check|commit [args...]   (commit reads its payload on stdin; prints {"ok":true,"job":"<id>"} at once)
 //        devflow-run job wait <id> [--seconds <1-540>]  (prints the command's own JSON and exit code, or {"ok":true,"pending":true,"job":"<id>"}: wait again)
 // check: a check with "lock": "<name>" holds that lock while it runs.
 // Prints one JSON object. Exit 1 means the operation could not run.
@@ -1257,10 +1257,9 @@ function runJob([subcommand, ...args]) {
   if (!JOB_SUBCOMMANDS.includes(subcommand)) {
     throw new Error('Usage: devflow-run job start check|commit [args...] | job wait <job> [--seconds <1-540>]');
   }
-  let stdin = '';
-  if (!process.stdin.isTTY) {
-    try { stdin = fs.readFileSync(0, 'utf8'); } catch { /* no stdin */ }
-  }
+  // Only commit takes a payload. Read fd 0 directly, never through process.stdin, which makes a pipe
+  // non-blocking and cuts off a payload that arrives in several writes.
+  const stdin = subcommand === 'commit' ? fs.readFileSync(0, 'utf8') : '';
   const id = randomUUID();
   const dir = jobDir(id);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
