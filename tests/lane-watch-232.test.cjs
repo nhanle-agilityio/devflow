@@ -104,6 +104,18 @@ test('a new devflow-lane session is a new-lane event; an existing or foreign one
   assert.deepEqual(result.lines, [{ event: 'new-lane', id: 'dddddddd-1', name: 'devflow-lane-4' }]);
 });
 
+test('a new lane in a worktree added after the watch started is a new-lane event', async () => {
+  const t = setup();
+  t.write([t.session('working')]);
+  const outside = path.join(t.dir, 'outside-worktree');
+  later(1200, () => {
+    sh(t.repo, 'worktree', 'add', '-q', '--detach', outside);
+    t.write([t.session('working'), { id: 'eeeeeeee', sessionId: 'eeeeeeee-1', name: 'devflow-lane-5', state: 'working', cwd: outside }]);
+  });
+  const result = await t.watch(['--sessions', FULL, '--seconds', '10']);
+  assert.deepEqual(result.lines, [{ event: 'new-lane', id: 'eeeeeeee-1', name: 'devflow-lane-5' }]);
+});
+
 test('--base reports base-moved when the remote branch advances', async () => {
   const t = setup();
   t.write([t.session('working')]);
