@@ -11,6 +11,8 @@ Arguments: $ARGUMENTS
 
 This skill is only the entry point. The work is done by the `devflow:next-task-engine` workflow. Running this command is the user's opt-in to run that workflow.
 
+**Environment:** commands must run on macOS and Linux. macOS has no `timeout` command: use the Bash tool's timeout parameter, or the helpers' own `--wait` or `--seconds` options. Python snippets must run on Python 3.9: `datetime.timezone.utc`, not `datetime.UTC`, and no 3.10+ syntax. Prefer the devflow helpers over ad-hoc scripts.
+
 ## 1. Preflight
 
 Fail fast with a clear message if any check fails; do not start the workflow.
