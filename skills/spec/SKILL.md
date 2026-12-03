@@ -20,6 +20,8 @@ Two modes share steps 1 and 2:
 
 Follow the steps in order. Announce each by number.
 
+Cleanup: before it ends, in every outcome, spec stops every dev server and other background process it started and closes the browser sessions and tabs it opened. It never leaves a process listening on the port of `verify.devServer.url`: the Verify stage of every lane needs that port, and a leftover server makes each of them fail with `ran=false`.
+
 ## 1. Analyse
 
 - Read `.claude/devflow.json` (if missing, tell the user to run `/devflow:init` and stop) and `CLAUDE.md`.

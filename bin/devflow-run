@@ -25,6 +25,7 @@
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
@@ -1086,9 +1087,81 @@ async function runLock([action, ...args]) {
   }
   if (name !== 'verify') throw new Error('Server operations require the Verify lock');
   if (action === 'stop') return { ok: true, stopped: await stopLeaseGroup(name, token) };
-  const server = readConfig(CONFIG_PATH).verify?.devServer?.run;
+  const devServer = readConfig(CONFIG_PATH).verify?.devServer;
+  let server = devServer?.run;
+  let url = devServer?.url;
   if (typeof server !== 'string' || !server.trim()) throw new Error('No Verify dev server command is configured');
+  if (url !== undefined && typeof url !== 'string') throw new Error('verify.devServer.url must be a string');
+  let target = urlTarget(url);
+  if (PORT_TOKEN.test(server) || PORT_TOKEN.test(url ?? '')) {
+    if (!url) throw new Error('verify.devServer.url is required when the dev server uses {port}');
+    target = urlTarget(url.replace(PORT_ALL, '0'));
+    if (!target) throw new Error('verify.devServer.url is not a valid URL');
+    target.port = await freePort(target.host);
+    server = server.replace(PORT_ALL, String(target.port));
+    url = url.replace(PORT_ALL, String(target.port));
+  } else if (target && await portHeld(target.host, target.port)) {
+    return { ok: true, ran: false, portInUse: { port: target.port, ...portHolder(target.port) } };
+  }
+  if (target) process.stdout.write(JSON.stringify({ ok: true, serving: true, url, port: target.port }) + '\n');
   return runCheck({ run: server, timeoutSeconds: Infinity }, undefined, { name, token, server: true }).then((result) => ({ ok: true, ...result }));
+}
+
+const PORT_TOKEN = /\{port\}/; // Without the g flag, so .test keeps no state; substitution uses a global copy.
+const PORT_ALL = /\{port\}/g;
+
+// The host and TCP port of a dev server URL (an explicit port, else 80 or 443 by scheme); null when it has none.
+function urlTarget(value) {
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return null;
+  }
+  const port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : parsed.protocol === 'http:' ? 80 : 0);
+  return port ? { host: parsed.hostname.replace(/^\[|\]$/g, ''), port } : null;
+}
+
+function freePort(host) {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, host, () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+// True when something already listens on host:port: a TCP connect succeeds or the port cannot be bound.
+async function portHeld(host, port) {
+  const connects = await new Promise((resolve) => {
+    const socket = net.connect({ host, port });
+    socket.setTimeout(2000, () => socket.destroy());
+    socket.once('connect', () => resolve(true));
+    socket.once('error', () => resolve(false));
+    socket.once('close', () => resolve(false));
+    socket.once('connect', () => socket.destroy());
+  });
+  if (connects) return true;
+  return new Promise((resolve) => {
+    const probe = net.createServer();
+    probe.once('error', (error) => resolve(error.code === 'EADDRINUSE'));
+    probe.listen(port, host, () => probe.close(() => resolve(false)));
+  });
+}
+
+// Best effort: the PID and full command line of the process listening on a TCP port, null when unknown.
+function portHolder(port) {
+  const listed = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fpc'], { encoding: 'utf8' });
+  const lines = listed.status === 0 && typeof listed.stdout === 'string' ? listed.stdout.split('\n') : [];
+  const pidLine = lines.find((line) => /^p[1-9]\d*$/.test(line));
+  if (!pidLine) return { pid: null, command: null };
+  const pid = Number(pidLine.slice(1));
+  const name = lines.slice(lines.indexOf(pidLine) + 1).find((line) => line.startsWith('c'))?.slice(1);
+  const full = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
+  const command = full.status === 0 ? full.stdout.trim() : '';
+  return { pid, command: command || name || null };
 }
 
 async function withLock(name, waitSeconds, fn) {

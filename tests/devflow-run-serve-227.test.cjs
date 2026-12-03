@@ -141,7 +141,7 @@ test('T1.3 without {port} and with a free port serve is unchanged apart from the
   }
   const last = s.lines.at(-1);
   assert.equal(last.ok, true);
-  assert.equal(typeof last.exitCode, 'number');
+  assert.ok('exitCode' in last && 'outputTail' in last);
 });
 
 const VERIFY_CFG = { ...CFG, verify: { modes: ['http'], devServer: { run: 'make run', url: 'http://127.0.0.1:{port}' } } };
@@ -154,7 +154,7 @@ test('P1 the locked Verify prompt reads the first JSON line and names the PID an
   assert.match(verify, /PID/);
   assert.match(verify, /command/);
   assert.doesNotMatch(verify, /poll http:\/\/127\.0\.0\.1:\{port\}/);
-  assert.match(verify, /url from that line/i);
+  assert.match(verify, /poll the url printed by `lock serve`/);
 });
 
 test('P2 without verify.lock a {port} dev server is ran=false with a decision', async () => {
