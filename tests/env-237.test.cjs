@@ -17,7 +17,7 @@ for (const skill of ['autopilot', 'next-task']) {
     assert.match(m[0], /`timeout`/);
     assert.match(m[0], /macOS/);
     assert.match(m[0], /3\.9/);
-    assert.match(m[0], /`timezone\.utc`/);
+    assert.match(m[0], /`(?:datetime\.)?timezone\.utc`/);
     assert.match(m[0], /not `datetime\.UTC`/);
   });
 }
