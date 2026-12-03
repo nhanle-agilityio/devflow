@@ -242,7 +242,7 @@ test('S3 Verify and Ship use the model for the issue risk', async () => {
 const checks = [{ name: 'test', run: 'make test' }, { name: 'lint', run: 'make lint' }];
 
 function promptedChecks(prompt) {
-  if (prompt.includes('/bin/devflow-run" check`')) return checks.map(({ name }) => name);
+  if (prompt.includes('/bin/devflow-run" job start check`')) return checks.map(({ name }) => name);
   return checks.filter(({ run }) => prompt.includes(run)).map(({ name }) => name);
 }
 

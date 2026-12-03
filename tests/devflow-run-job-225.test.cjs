@@ -138,11 +138,11 @@ test('T1.2 Check and Commit prompts run as jobs with a 600000 ms wait', async ()
   const { calls } = await run({ ...BASE, issues: [1] }, { ...QA });
   const check = calls.find((c) => c.l.startsWith('check'));
   assertJobSteps(check.prompt, 'check');
-  assert.match(check.prompt, /Return its JSON/);
+  assert.match(check.prompt, /Return that JSON/);
   const commit = calls.find((c) => c.l.startsWith('commit'));
   assertJobSteps(commit.prompt, 'commit');
   assert.match(commit.prompt, /<<'DEVFLOW_COMMIT_JSON'\n\{.*\}\nDEVFLOW_COMMIT_JSON/);
-  assert.match(commit.prompt, /including on exit 1/);
+  assert.match(commit.prompt, /also on exit 1/);
 });
 
 test('T1.2 a selected re-check keeps --only in the start command', async () => {

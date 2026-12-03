@@ -42,7 +42,7 @@
         },
         {
           "label": "check #1",
-          "prompt": "fd1247f82033c9893c64895a5f7141838740b70ff47c7a3b825743fe3d5ee011",
+          "prompt": "dc9619058bd292c5dc2ebf9d9b7e85c1abfeee4f5c1340f67fe28ea8e912c8c6",
           "options": "bd16b1e2d3cce61daae3eb95c6726afaaea8d1d26f3605cdebfbe3412cb74361"
         },
         {
@@ -130,12 +130,12 @@
         },
         {
           "label": "commit #1",
-          "prompt": "3476ace49726cbb8be6088eda2578d4619334f6e78b15e3fdb085828402e936e",
+          "prompt": "beebd67f3549c62d3956625b8888de2f9e99e5ae63fde5d143af407e65b9648e",
           "options": "e4a11c66c07c5917f4673c8f8a2472e928d2d50449b1f4e0212a338006f8e74e"
         },
         {
           "label": "check #1",
-          "prompt": "fd1247f82033c9893c64895a5f7141838740b70ff47c7a3b825743fe3d5ee011",
+          "prompt": "dc9619058bd292c5dc2ebf9d9b7e85c1abfeee4f5c1340f67fe28ea8e912c8c6",
           "options": "bd16b1e2d3cce61daae3eb95c6726afaaea8d1d26f3605cdebfbe3412cb74361"
         },
         {
@@ -145,7 +145,7 @@
         },
         {
           "label": "check #1 (after fix 1)",
-          "prompt": "761905a81950ff10a9812f8afca9f25c5e17794d5c3ac9363e690b434eacbd7b",
+          "prompt": "78d83aef31484a84242b581a7679110254c7e361363de93e843593d75503c469",
           "options": "ed5543d1e3f33fd72f843e074c142bd3ff0ffa8cb708f2524c789cd98694c3a1"
         },
         {
@@ -233,7 +233,7 @@
         },
         {
           "label": "check #1",
-          "prompt": "fd1247f82033c9893c64895a5f7141838740b70ff47c7a3b825743fe3d5ee011",
+          "prompt": "dc9619058bd292c5dc2ebf9d9b7e85c1abfeee4f5c1340f67fe28ea8e912c8c6",
           "options": "bd16b1e2d3cce61daae3eb95c6726afaaea8d1d26f3605cdebfbe3412cb74361"
         },
         {
@@ -359,7 +359,7 @@
         },
         {
           "label": "check #1",
-          "prompt": "fd1247f82033c9893c64895a5f7141838740b70ff47c7a3b825743fe3d5ee011",
+          "prompt": "dc9619058bd292c5dc2ebf9d9b7e85c1abfeee4f5c1340f67fe28ea8e912c8c6",
           "options": "bd16b1e2d3cce61daae3eb95c6726afaaea8d1d26f3605cdebfbe3412cb74361"
         },
         {
@@ -399,7 +399,7 @@
         },
         {
           "label": "check #2",
-          "prompt": "fd1247f82033c9893c64895a5f7141838740b70ff47c7a3b825743fe3d5ee011",
+          "prompt": "dc9619058bd292c5dc2ebf9d9b7e85c1abfeee4f5c1340f67fe28ea8e912c8c6",
           "options": "21e627f3672ef3ff8a9049a89d675f46e0c655e8879355a9a3446a8244920de5"
         },
         {

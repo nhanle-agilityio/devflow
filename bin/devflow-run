@@ -19,6 +19,8 @@
 //        devflow-run lock release|renew --name <name> --token <token>
 //        devflow-run lock serve|stop --name verify --token <token>
 //        devflow-run park --issue <n> --stage <stage>   (stashes uncommitted work as "devflow #<n> blocked at <stage>")
+//        devflow-run job start check|commit [args...]   (stdin is forwarded; prints {"ok":true,"job":"<id>"} at once)
+//        devflow-run job wait <id> [--seconds <1-540>]  (prints the command's own JSON and exit code, or {"ok":true,"pending":true,"job":"<id>"}: wait again)
 // check: a check with "lock": "<name>" holds that lock while it runs.
 // Prints one JSON object. Exit 1 means the operation could not run.
 
@@ -1233,7 +1235,101 @@ function runPark(args) {
   return { ok: true, stashed, message, ...(recoveryPath ? { recoveryPath } : {}) };
 }
 
+// Long runs (check, commit) outlast one agent Bash call, so they run as a detached job the agent waits on.
+const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const JOB_SUBCOMMANDS = ['check', 'commit'];
+const MAX_WAIT_SECONDS = 540;
+
+const jobDir = (id) => path.join(os.tmpdir(), 'devflow-jobs', id);
+
+function jobId(id) {
+  if (!JOB_ID.test(id || '')) throw new Error(`Unknown job: ${id ?? '(missing)'}`);
+  return id;
+}
+
+function writeAtomic(file, text) {
+  const temporary = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, text);
+  fs.renameSync(temporary, file);
+}
+
+function runJob([subcommand, ...args]) {
+  if (!JOB_SUBCOMMANDS.includes(subcommand)) {
+    throw new Error('Usage: devflow-run job start check|commit [args...] | job wait <job> [--seconds <1-540>]');
+  }
+  let stdin = '';
+  if (!process.stdin.isTTY) {
+    try { stdin = fs.readFileSync(0, 'utf8'); } catch { /* no stdin */ }
+  }
+  const id = randomUUID();
+  const dir = jobDir(id);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(dir, 'job.json'), JSON.stringify({ cwd: process.cwd(), subcommand, args }));
+  fs.writeFileSync(path.join(dir, 'stdin'), stdin);
+  const runner = spawn(process.execPath, [__filename, 'job', 'run', id], { detached: true, stdio: 'ignore' });
+  runner.unref();
+  if (runner.pid) fs.writeFileSync(path.join(dir, 'pid'), String(runner.pid));
+  return { ok: true, job: id };
+}
+
+// Internal: runs inside the detached process and records the child's exit code and stdout for `job wait`.
+function runJobProcess([id]) {
+  const dir = jobDir(jobId(id));
+  fs.writeFileSync(path.join(dir, 'pid'), String(process.pid));
+  const { cwd, subcommand, args } = JSON.parse(fs.readFileSync(path.join(dir, 'job.json'), 'utf8'));
+  const child = spawnSync(process.execPath, [__filename, subcommand, ...args], {
+    cwd, input: fs.readFileSync(path.join(dir, 'stdin')), encoding: 'utf8', maxBuffer: 1024 * 1024 * 1024,
+  });
+  const exitCode = typeof child.status === 'number' ? child.status : 1;
+  writeAtomic(path.join(dir, 'result.json'), JSON.stringify({
+    exitCode, stdout: child.stdout || '', stderr: (child.stderr || (child.error ? child.error.message : '')).slice(-4000),
+  }));
+  return undefined;
+}
+
+async function waitJob([id, ...rest]) {
+  const dir = jobDir(jobId(id));
+  let seconds = MAX_WAIT_SECONDS;
+  if (rest.length) {
+    if (rest.length !== 2 || rest[0] !== '--seconds' || !/^\d+$/.test(rest[1]) || Number(rest[1]) < 1 || Number(rest[1]) > MAX_WAIT_SECONDS) {
+      throw new Error(`Expected --seconds as an integer from 1 to ${MAX_WAIT_SECONDS}`);
+    }
+    seconds = Number(rest[1]);
+  }
+  if (!fs.existsSync(dir)) throw new Error(`Unknown job: ${id}`);
+  const resultFile = path.join(dir, 'result.json');
+  const alive = () => {
+    try { process.kill(Number(fs.readFileSync(path.join(dir, 'pid'), 'utf8')), 0); return true; } catch (error) {
+      return error.code === 'EPERM' || error.code === 'ENOENT';
+    }
+  };
+  const deadline = Date.now() + seconds * 1000;
+  for (;;) {
+    if (fs.existsSync(resultFile)) {
+      const { exitCode, stdout, stderr } = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+      fs.rmSync(dir, { recursive: true, force: true });
+      process.stdout.write(stdout || JSON.stringify({ ok: false, error: `Job ${id} produced no output${stderr ? `: ${stderr}` : ''}` }) + '\n');
+      process.exitCode = exitCode;
+      return undefined;
+    }
+    if (!alive() && !fs.existsSync(resultFile)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return { ok: false, error: `Job ${id} ended without a result` };
+    }
+    if (Date.now() >= deadline) return { ok: true, pending: true, job: id };
+    await delay(500);
+  }
+}
+
+function jobCommand([action, ...rest]) {
+  if (action === 'start') return runJob(rest);
+  if (action === 'wait') return waitJob(rest);
+  if (action === 'run') return runJobProcess(rest);
+  throw new Error('Usage: devflow-run job start check|commit [args...] | job wait <job> [--seconds <1-540>]');
+}
+
 async function main([subcommand, ...options]) {
+  if (subcommand === 'job') return jobCommand(options);
   if (subcommand === 'commit' && !options.length) return runCommit();
   if (subcommand === 'lock') return runLock(options);
   if (subcommand === 'branch') return runBranch(options);

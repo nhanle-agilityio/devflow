@@ -222,7 +222,7 @@ test('F11 a check with a lock makes stage prompts use devflow-run check and forb
   const impl = calls.find((c) => c.l.startsWith('implement'));
   assert.ok(impl, 'implement ran');
   assert.match(impl.prompt, /lock "db"/);
-  assert.match(impl.prompt, /devflow-run" check/);
+  assert.match(impl.prompt, /devflow-run" job start check/);
   assert.match(impl.prompt, /never reset or migrate/i);
   const plain = await engine({ ...ARGS, issues: [1] });
   assert.doesNotMatch(plain.calls.find((c) => c.l.startsWith('implement')).prompt, /never reset or migrate/i);
