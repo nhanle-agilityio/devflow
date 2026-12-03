@@ -126,4 +126,17 @@ async function helpers() {
   const fn = new AsyncFunction('args', 'agent', 'phase', 'log', 'parallel', SRC);
   return fn({ exports: true }, null, () => {}, () => {}, null);
 }
-module.exports = { CFG, BASE, QA, run, helpers };
+// The JSON a commit or ship prompt passes as one `--payload-b64 <base64>` argument (see #229).
+function payloadOf(prompt) {
+  const expanded = /--payload-b64 \u00ab(.*?)\u00bb/.exec(prompt); // a prompt already run through expand()
+  if (expanded) return JSON.parse(expanded[1]);
+  const match = /--payload-b64 '?([A-Za-z0-9+/=]+)'?/.exec(prompt);
+  if (!match) throw new Error('missing --payload-b64 argument in prompt');
+  return JSON.parse(Buffer.from(match[1], 'base64').toString('utf8'));
+}
+// The prompt with its `--payload-b64` argument replaced by the decoded JSON, for assertions on the payload's text.
+function expand(prompt) {
+  return String(prompt).replace(/--payload-b64 '?([A-Za-z0-9+/=]+)'?/g,
+    (_, b64) => '--payload-b64 \u00ab' + JSON.stringify(JSON.parse(Buffer.from(b64, 'base64').toString('utf8'))) + '\u00bb');
+}
+module.exports = { CFG, BASE, QA, run, helpers, payloadOf, expand };

@@ -14,12 +14,14 @@
 //        devflow-run commit < payload.json   (paths may be absolute under the repository root; optional testLock
 //                                             names a lock held during the red check)
 //        devflow-run push --branch <branch> [--remote origin] [--head <sha>] [--expected-remote-head <sha> --retry-commit <sha>]
-//        devflow-run pr-body [--template <path>] < payload.json
+//        devflow-run commit [--payload-b64 <base64 of the JSON>]   (without the option the payload is read on stdin)
+//        devflow-run pr-body [--template <path>] [--payload-b64 <base64>] [--stack-line <text>] [--out-of-scope <item>]... [< payload.json]
+//                 (--stack-line, which may be empty, replaces the payload's stackLine; --out-of-scope, repeated, replaces outOfScope)
 //        devflow-run lock acquire --name <name> [--wait <seconds>] [--owner-pid <pid> | --supervise]
 //        devflow-run lock release|renew --name <name> --token <token>
 //        devflow-run lock serve|stop --name verify --token <token>
 //        devflow-run park --issue <n> --stage <stage>   (stashes uncommitted work as "devflow #<n> blocked at <stage>")
-//        devflow-run job start check|commit [args...]   (commit reads its payload on stdin; prints {"ok":true,"job":"<id>"} at once)
+//        devflow-run job start check|commit [args...]   (commit takes --payload-b64 or reads its payload on stdin; prints {"ok":true,"job":"<id>"} at once)
 //        devflow-run job wait <id> [--seconds <1-540>]  (prints the command's own JSON and exit code, or {"ok":true,"pending":true,"job":"<id>"}: wait again)
 // check: a check with "lock": "<name>" holds that lock while it runs.
 // Prints one JSON object. Exit 1 means the operation could not run.
@@ -701,12 +703,36 @@ function runPush(args) {
   return { ok: true, branch, remote, pushed: true };
 }
 
+// A payload comes as one base64 argument (no heredoc or pipe needed) or, without it, on stdin (fd 0).
+function readPayload(b64) {
+  if (b64 === undefined) return JSON.parse(fs.readFileSync(0, 'utf8'));
+  if (!b64 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || b64.length % 4 !== 0) throw new Error('Invalid payload: --payload-b64 is not valid base64');
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(b64, 'base64'));
+  } catch {
+    throw new Error('Invalid payload: --payload-b64 is not valid UTF-8');
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error('Invalid payload: --payload-b64 is not valid JSON');
+  }
+}
+
 function runPrBody(args) {
-  const { template } = optionsFor(args, ['template']);
+  const { template, 'payload-b64': payloadB64, 'stack-line': stackOverride, 'out-of-scope': outOfScopeOverride } =
+    parseArgs({ args, options: {
+      template: { type: 'string' }, 'payload-b64': { type: 'string' }, 'stack-line': { type: 'string' },
+      'out-of-scope': { type: 'string', multiple: true },
+    } }).values;
+  const given = readPayload(payloadB64);
+  if (stackOverride !== undefined) given.stackLine = stackOverride;
+  if (outOfScopeOverride) given.outOfScope = outOfScopeOverride;
   const {
     issue, type, scope, summary, how, riskLine, stackLine, isFix, rootCause, tests, checks,
     verification, manualChecks, reviewNotes, openFindings, decisions, assumptions, outOfScope, reviewTrace, runMarker, closes,
-  } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  } = given;
   const isLine = (value) => typeof value === 'string' && !/[\r\n]/.test(value);
   if (!isLine(issue?.title) || !isLine(type) || !isLine(scope) || !isLine(runMarker) ||
       !Array.isArray(reviewTrace) || reviewTrace.length !== 3 || !reviewTrace.every(isLine) ||
@@ -792,13 +818,14 @@ async function checkRed(sha, setup, testCommand, lease) {
   }
 }
 
-async function runCommit() {
+async function runCommit(args = []) {
+  const { 'payload-b64': payloadB64 } = optionsFor(args, ['payload-b64']);
   const config = readConfig(CONFIG_PATH);
   const protectedName = protectedMatcher(config);
   const branch = git('symbolic-ref', 'HEAD').trimEnd().replace(/^refs\/heads\//, '');
   if (protectedName(branch)) throw new Error(`Refusing protected branch ${branch}`);
 
-  const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const payload = readPayload(payloadB64);
   const { scope, type, title, qaFiles: rawQa, devFiles: rawDev, separate, testCommand, setup, testLock } = payload;
   const nonEmptyString = (value) => typeof value === 'string' && !!value.trim();
   const stringList = (value) => Array.isArray(value) && value.every(nonEmptyString);
@@ -1265,9 +1292,10 @@ function runJob([subcommand, ...args]) {
   if (!JOB_SUBCOMMANDS.includes(subcommand)) {
     throw new Error('Usage: devflow-run job start check|commit [args...] | job wait <job> [--seconds <1-540>]');
   }
-  // Only commit takes a payload. Read fd 0 directly, never through process.stdin, which makes a pipe
-  // non-blocking and cuts off a payload that arrives in several writes.
-  const stdin = subcommand === 'commit' ? fs.readFileSync(0, 'utf8') : '';
+  // Only commit takes a payload, and --payload-b64 carries it in the arguments. Without it, read fd 0 directly,
+  // never through process.stdin, which makes a pipe non-blocking and cuts off a payload that arrives in several writes.
+  const stdin = subcommand === 'commit' && !args.some((arg) => arg === '--payload-b64' || arg.startsWith('--payload-b64='))
+    ? fs.readFileSync(0, 'utf8') : '';
   const id = randomUUID();
   const dir = jobDir(id);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -1337,7 +1365,7 @@ function jobCommand([action, ...rest]) {
 
 async function main([subcommand, ...options]) {
   if (subcommand === 'job') return jobCommand(options);
-  if (subcommand === 'commit' && !options.length) return runCommit();
+  if (subcommand === 'commit') return runCommit(options);
   if (subcommand === 'lock') return runLock(options);
   if (subcommand === 'branch') return runBranch(options);
   if (subcommand === 'worktree') return runWorktree(options);

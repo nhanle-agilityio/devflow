@@ -84,7 +84,7 @@ test('A6.5 Ship records the issue agent-call count and existing trace fields in 
   const claim = calls.findIndex((call) => call.l === 'claim #7');
   assert.ok(claim >= 0 && ship > claim, 'Expected Claim followed by Ship for issue #7');
 
-  const field = /"runMarker"\s*:\s*("(?:\\.|[^"\\])*")/.exec(calls[ship].prompt);
+  const field = /"runMarker"\s*:\s*("(?:\\.|[^"\\])*")/.exec(require('./engine-harness.cjs').expand(calls[ship].prompt));
   assert.ok(field, 'Expected runMarker in the PR body payload');
   const marker = /^<!-- devflow-run (\{.*\}) -->$/.exec(JSON.parse(field[1]));
   assert.ok(marker, 'Expected a devflow-run comment with JSON');

@@ -102,9 +102,7 @@ function assertShipped({ result, calls }) {
 function assertEpicDecision(runResult, stage) {
   const ship = assertShipped(runResult);
   const line = `epic #42 could not be read at ${stage}; continued on the issue's criteria and Test cases`;
-  const payload = ship.match(/<<'DEVFLOW_PR_JSON'\n([\s\S]+?)\nDEVFLOW_PR_JSON/);
-  assert.ok(payload, 'Expected the Ship PR data');
-  const { decisions } = JSON.parse(payload[1]);
+  const { decisions } = require('./engine-harness.cjs').payloadOf(ship);
   assert.equal(decisions.filter((entry) => entry === line).length, 1, 'Expected the decision once in the PR data');
   assert.equal(runResult.result.notes.filter((note) => note === line).length, 1, 'Expected the decision once in the run notes');
   assert.match(ship, /^3\. Label the new PR .*"decisions:review"/m);

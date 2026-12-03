@@ -10,7 +10,7 @@ const { CFG, BASE, QA, run, helpers } = require('./engine-harness.cjs');
 const scanner = require('../bin/devflow-scan');
 
 const labels = (calls) => calls.map((c) => c.l.split(' ')[0]);
-const prompt = (calls, label) => (calls.find((c) => c.l.startsWith(label)) || {}).prompt || '';
+const prompt = (calls, label) => require('./engine-harness.cjs').expand((calls.find((c) => c.l.startsWith(label)) || {}).prompt || '');
 const has = (calls, label) => calls.some((c) => c.l.startsWith(label));
 
 test('runs without args stops with a message', async () => {
@@ -482,7 +482,7 @@ async function epicClosures(shipRead = {}, body = T17_EPIC_BODY) {
   const rd = { specRead: 'epic #92', epicRead: true };
   const { calls } = await run({ ...BASE, issues: [1] }, { body, planOut: rd, devOut: rd, shipRead });
   const ship = prompt(calls, 'ship');
-  const payload = JSON.parse(ship.split("<<'DEVFLOW_PR_JSON'\n")[1].split('\nDEVFLOW_PR_JSON')[0]);
+  const payload = require('./engine-harness.cjs').payloadOf(ship);
   return { read: prompt(calls, 'claim check'), ship, payload };
 }
 

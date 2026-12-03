@@ -115,7 +115,7 @@ async function run(args, opts = {}) {
 }
 const labelOf = (c) => c.l.split(' ')[0];
 const count = (calls, label) => calls.filter((c) => labelOf(c) === label).length;
-const prompt = (calls, label) => (calls.find((c) => labelOf(c) === label) || {}).prompt || '';
+const prompt = (calls, label) => require('./engine-harness.cjs').expand((calls.find((c) => labelOf(c) === label) || {}).prompt || '');
 const occurrences = (calls, text) => calls.reduce((n, c) => n + c.prompt.split(text).length - 1, 0);
 const planWith = (questions, status = 'blocked') => ({ status, questions });
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
