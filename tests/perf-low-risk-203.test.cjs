@@ -120,10 +120,7 @@ function commitPayload(run) {
   assert.equal(run.entry.status, 'pr', run.entry.reason);
   const [call] = stageCalls(run, 'commit');
   assert.ok(call, 'expected a commit call');
-  const marker = 'DEVFLOW_COMMIT_JSON';
-  const start = "<<'" + marker + "'\n";
-  assert.ok(call.prompt.includes(start), 'missing commit payload');
-  return JSON.parse(call.prompt.split(start)[1].split('\n' + marker)[0]);
+  return require('./engine-harness.cjs').payloadOf(call.prompt);
 }
 
 test('S1 full low- and high-risk runs use explicit stage models', async () => {

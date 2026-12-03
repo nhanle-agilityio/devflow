@@ -62,7 +62,7 @@
         },
         {
           "label": "ship #1",
-          "prompt": "81a09c09b5e6151b1eb2d592d2ec9f019b872f95c1d46bce7afbea99da720087",
+          "prompt": "a71dc1883aca6fa723c44d4d5dfd078a2997ff2e0198662f99dc8384c25d3a28",
           "options": "90c7bc38b39344a8c598d9bc72c6a253819bff0602f5bdd5fad436e412e8840e"
         },
         {
@@ -130,7 +130,7 @@
         },
         {
           "label": "commit #1",
-          "prompt": "beebd67f3549c62d3956625b8888de2f9e99e5ae63fde5d143af407e65b9648e",
+          "prompt": "ddd4f956d281f18db2351fb90950ba8231330b30611cbe01b287c7cab338921e",
           "options": "e4a11c66c07c5917f4673c8f8a2472e928d2d50449b1f4e0212a338006f8e74e"
         },
         {
@@ -170,7 +170,7 @@
         },
         {
           "label": "ship #1",
-          "prompt": "c21739f50ff9f47e0e6bbd6b7bd3a726f00523feb8a89ff64cc851124353763a",
+          "prompt": "a7220eb94bf5818eedc033316a81a27296b1af411d806092165183df88071f2d",
           "options": "2cd338972339899c5823ae0dd9d416c10f5f7df04def63f3919d3e61814d0fcd"
         },
         {
@@ -253,7 +253,7 @@
         },
         {
           "label": "ship #1",
-          "prompt": "cdbd7821d16afd4cb1c07664e5c6c1cdf4d4248edf1bf857e33f342a323ddf94",
+          "prompt": "33fb995408548098a46a5f5db1d7a547dc143cdfb97b7d3f225447cf7e4f49fc",
           "options": "2cd338972339899c5823ae0dd9d416c10f5f7df04def63f3919d3e61814d0fcd"
         },
         {
@@ -379,7 +379,7 @@
         },
         {
           "label": "ship #1",
-          "prompt": "0c9a174b9d4647dd01330ed58d49bcd05ac4d0642b1ca335b0ea5cb1517c84c2",
+          "prompt": "294f805fc30bbb64fdcee04ee177d6570d3c7ba228866690a878f6ca90407f51",
           "options": "90c7bc38b39344a8c598d9bc72c6a253819bff0602f5bdd5fad436e412e8840e"
         },
         {
@@ -419,7 +419,7 @@
         },
         {
           "label": "ship #2",
-          "prompt": "08a5c6dc90e0c13884e85cc58d9ea91deb8f81d30e3884d1c468737630cddf16",
+          "prompt": "556e7935a7a062b13bfd1220a50e1030b0e9239b96019fbef02996c70f38304e",
           "options": "3f59efbfe2b749f8bfb0f0b55e04b0f1fbd0bba2fcc9a9024f5ec8ff4c5dd032"
         }
       ],

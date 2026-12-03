@@ -141,7 +141,7 @@ test('T1.2 Check and Commit prompts run as jobs with a 600000 ms wait', async ()
   assert.match(check.prompt, /Return that JSON/);
   const commit = calls.find((c) => c.l.startsWith('commit'));
   assertJobSteps(commit.prompt, 'commit');
-  assert.match(commit.prompt, /<<'DEVFLOW_COMMIT_JSON'\n\{.*\}\nDEVFLOW_COMMIT_JSON/);
+  assert.match(commit.prompt, /job start commit --payload-b64 '?[A-Za-z0-9+\/=]+'?` \(prints/);
   assert.match(commit.prompt, /also on exit 1/);
 });
 

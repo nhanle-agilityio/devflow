@@ -15,7 +15,7 @@ export const meta = {
 
 
 // Test hook: pure helpers are hoisted declarations taking every input as a parameter; they never touch run state.
-if (args && args.exports === true) return { normalizeOutput, branchNameFor, outside, overlap, globToRegExp, priorityRank, orderIssues, isFixIssue, pathFor, hasHttpOrE2eRow, epicFor, classifyQuestion, questionsSchema, decisionLine, addDecisions, questionLine, warningQuestion, pickClaimWinner, nextStep }
+if (args && args.exports === true) return { toBase64, normalizeOutput, branchNameFor, outside, overlap, globToRegExp, priorityRank, orderIssues, isFixIssue, pathFor, hasHttpOrE2eRow, epicFor, classifyQuestion, questionsSchema, decisionLine, addDecisions, questionLine, warningQuestion, pickClaimWinner, nextStep }
 
 // Run through /devflow:next-task only (preflight, args); called directly it has no args, so stop with a message.
 const missing = ['config'].filter((k) => !args || !args[k])
@@ -1021,6 +1021,26 @@ function branchNameFor(issue, pattern) {
   return pattern.replace(/\{(type|issue|slug)\}/g, (_, key) => values[key])
 }
 
+// UTF-8 base64 without Buffer or btoa, which the Workflow runtime does not promise.
+function toBase64(text) {
+  const bytes = []
+  for (const ch of String(text)) {
+    let c = ch.codePointAt(0)
+    if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd
+    if (c < 0x80) bytes.push(c)
+    else if (c < 0x800) bytes.push(0xc0 | (c >> 6), 0x80 | (c & 63))
+    else if (c < 0x10000) bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63))
+    else bytes.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63))
+  }
+  const digits = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0)
+    out += digits[n >> 18] + digits[(n >> 12) & 63] + (i + 1 < bytes.length ? digits[(n >> 6) & 63] : '=') + (i + 2 < bytes.length ? digits[n & 63] : '=')
+  }
+  return out
+}
+
 function shellWord(value) {
   const text = String(value)
   return /^[A-Za-z0-9_./,:@%+-]+$/.test(text) ? text : "'" + text.replace(/'/g, "'\\''") + "'"
@@ -1032,9 +1052,9 @@ function runCommand(subcommand, options) {
 }
 
 // check and commit can outlast one Bash call, so they run as a background job.
-function jobSteps(subcommand, options, stdin) {
-  const start = runCommand('job', ['start', subcommand, ...options]).trimEnd()
-  const first = stdin ? `\n\`\`\`sh\n${start} <<'DEVFLOW_COMMIT_JSON'\n${stdin}\nDEVFLOW_COMMIT_JSON\n\`\`\`\n` : `\`${start}\``
+function jobSteps(subcommand, options, payload) {
+  const start = runCommand('job', ['start', subcommand, ...options, ...(payload ? ['--payload-b64', toBase64(payload)] : [])]).trimEnd()
+  const first = `\`${start}\``
   return `run ${first} (prints {"ok":true,"job":"<id>"}), then run \`${runCommand('job', ['wait']).trimEnd()} <id>\` with the Bash tool's timeout parameter set to 600000. While it prints "pending": true, run the same wait command again. Its final JSON, also on exit 1, is the result.`
 }
 
@@ -1601,16 +1621,12 @@ PR rendering inputs to check before publishing:
 Steps:
 0. The intended base is ${prBase}.${canUnstack ? ` If reusing a PR, retarget to ${base} if step 1b finds the parent merged. Keep existing labels except "${labels.stacked}" in step 1b and the risk label change in step 3.` : ''} ${risk.prNumber ? `Reuse open PR #${risk.prNumber} for head ${branch} in ${repository}. Before pushing, confirm it is still open for this head${risk.prBase ? ' and base ' + risk.prBase : ''}. If it closed, merged or moved, return ok=false with stopped. Never open a new PR. Return reused=true, ${risk.prBase ? 'retarget to the intended base when it differs' : 'leave the PR base unchanged'}, update the title and body in step 2 and continue with the issue labels.` : `Before pushing confirm no PR opened for ${branch} in ${repository}. If one did, return ok=false with stopped.`} If a reused PR acquired "${labels.riskHigh}" since the ownership read and the computed risk is low, return ok=false with stopped before pushing so it can be re-read.
 1. Run \`${runCommand('push', ['--branch', branch, '--remote', remote].concat(['--head', state.checkedHead]))}\`. If it exits 1, return ok=false with its error. If it reports that the checked commit is no longer HEAD, put that error in stopped and do nothing further.${canUnstack ? `
-1b. Read PR #${parents[0].prNumber} with pull_request_read. Merged (\`merged_at\` is not null), targeting ${base} in ${repository} and with a landing commit on ${baseRef}: in steps 0, 2 and 3 use base ${base} (on a reused PR retarget to it, remove the stack line and the "${labels.stacked}" label), set stackLine to an empty string in the payload and do not add the "${labels.stacked}" label, and return unstacked=true. Closed without a verified landing in ${base}: stop and return ok=false with the problem.` : ''}
+1b. Read PR #${parents[0].prNumber} with pull_request_read. Merged (\`merged_at\` is not null), targeting ${base} in ${repository} and with a landing commit on ${baseRef}: in steps 0, 2 and 3 use base ${base} (on a reused PR retarget to it, remove the stack line and the "${labels.stacked}" label), run step 2 with \`--stack-line ""\` (an empty stack line) and do not add the "${labels.stacked}" label, and return unstacked=true. Closed without a verified landing in ${base}: stop and return ok=false with the problem.` : ''}
 1d. When reusing a PR, read its current body with pull_request_read (get) before rendering. If the read fails, return ok=false without replacing the body. If it has a generated integrated stack line ("merged into this branch at" or "integrated into this branch"), keep every recorded parent. Use the first format, with the checked SHA if the old line has no SHA. Include any newly integrated parents in the same line, once each. Read each parent PR individually. Only drop the integrated stack line once every recorded parent has a merged_at value, targeted the configured base ${base} in ${gh.owner}/${gh.repo}, and its landing commit is in the child branch. Otherwise keep the record. Keep an existing direct stack line if its non-project base is unchanged and the payload has no stack line. Apply this to every render.
-2. Render the PR title and body. Use this command and the payload changes from steps 1b and 1d.
-\`\`\`sh
-${renderCommand} <<'DEVFLOW_PR_JSON'
-${JSON.stringify(payload, null, 2)}
-DEVFLOW_PR_JSON
-\`\`\`
+2. Render the PR title and body. Use this command. It is one line: add no heredoc and no JSON editing. Express the stack line changes from steps 1b and 1d with one more argument, \`--stack-line "<text>"\` (the text replaces the payload's stackLine; \`--stack-line ""\` clears it). Without that argument the payload's stackLine is used.
+\`${renderCommand} --payload-b64 ${toBase64(JSON.stringify(payload))}\`
 If rendering exits 1, return ok=false with its error. Use the returned title and body unchanged with the GitHub MCP. Create a PR with head ${branch} and base ${prBase} in ${gh.owner}/${gh.repo}, or update the existing PR from step 0. Use the base determined in step 1b when applicable.
-2b. Out of scope: for each out-of-scope item that describes a real problem in the product (not a note about style or a remark), search open issues in ${gh.owner}/${gh.repo} for one that already covers it; if there is none, create an issue titled "[follow-up #${issue.number}] <short summary>" with labels "${labels.triage}" only (never "${labels.ready}": a human triages it) and a body ${args.bugTemplatePath ? `from the bug template at ${args.bugTemplatePath} (keep its headings, "unknown" or "None" where you have nothing)` : 'with the sections Context, Expected, Actual, Repro, Introduced by, Risk, Acceptance criteria, Scope, Test cases and Dependencies'}; Context says it was found while working on #${issue.number}. The body also has a line "Found in: #<PR number>" (the number of the PR opened in step 2, or of the reused PR; when no PR exists yet, the line is "Found in: ${branch}", the branch name) and, when the location of the problem is known, the \`file:line\` of it (for example src/a.js:10); with no known location write only the "Found in:" line. Then comment on the new issue: suggest a priority (one of ${priorityList.join(', ')}) and a risk (${labels.riskLow} or ${labels.riskHigh}, judged against risk.highWhen and risk.highPaths; unsure means high), each with a one-line reason, and say that a human sets the labels and "${labels.ready}". Do not set those labels yourself. For every such issue, replace its outOfScope entry in the payload with "<item>: #<number>". Keep remarks as they are. If any entries changed, run the same pr-body command with the updated payload and use its returned title and body unchanged to update the PR. Return the issues in followUps (existing=true for one that was already open).
+2b. Out of scope: for each out-of-scope item that describes a real problem in the product (not a note about style or a remark), search open issues in ${gh.owner}/${gh.repo} for one that already covers it; if there is none, create an issue titled "[follow-up #${issue.number}] <short summary>" with labels "${labels.triage}" only (never "${labels.ready}": a human triages it) and a body ${args.bugTemplatePath ? `from the bug template at ${args.bugTemplatePath} (keep its headings, "unknown" or "None" where you have nothing)` : 'with the sections Context, Expected, Actual, Repro, Introduced by, Risk, Acceptance criteria, Scope, Test cases and Dependencies'}; Context says it was found while working on #${issue.number}. The body also has a line "Found in: #<PR number>" (the number of the PR opened in step 2, or of the reused PR; when no PR exists yet, the line is "Found in: ${branch}", the branch name) and, when the location of the problem is known, the \`file:line\` of it (for example src/a.js:10); with no known location write only the "Found in:" line. Then comment on the new issue: suggest a priority (one of ${priorityList.join(', ')}) and a risk (${labels.riskLow} or ${labels.riskHigh}, judged against risk.highWhen and risk.highPaths; unsure means high), each with a one-line reason, and say that a human sets the labels and "${labels.ready}". Do not set those labels yourself. For every such issue, replace its outOfScope entry with "<item>: #<number>". Keep remarks as they are. If any entries changed, run the same pr-body command again with one \`--out-of-scope "<entry>"\` argument per entry of the new Out of scope list, in order (this replaces the payload's list; keep the \`--stack-line\` argument of step 2 if you used one), and use its returned title and body unchanged to update the PR. Return the issues in followUps (existing=true for one that was already open).
 3. Label the new PR or update the reused PR (use issue_write with the PR number and read its labels first): ${prLabels.map((l) => '"' + l + '"').join(', ')}. Keep all existing labels except as specified here${canUnstack ? ' and in step 1b' : ''}.${prRisk === labels.riskHigh ? `\n   Remove "${labels.riskLow}" from the PR if present. Never remove "${labels.riskHigh}".` : ''}
 4. On issue #${issue.number} add the label "${labels.review}" and remove "${labels.inProgress}" (keep other labels).${risk.escalation ? ` Also add "${labels.riskHigh}" to the issue and remove "${labels.riskLow}" (the change was escalated to high).` : ''}
 5. Stay on the branch. ${isolated ? 'This checkout is a dedicated worktree.' : 'The engine handles checkout restoration.'}
