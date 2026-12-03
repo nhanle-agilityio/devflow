@@ -37,7 +37,7 @@ test('U2 the Monitor wakes on changes since it was armed', () => {
   assert.match(loop, /ids/i);
   assert.match(loop, /working/i);
   assert.match(loop, /lane watch --sessions <ids>/);
-  assert.match(loop, /new `devflow-lane-\*` session/);
+  assert.match(loop, /`new-lane` for a new lane session/);
 });
 
 test('U3 each tick acquires and releases the epic lock', () => {
