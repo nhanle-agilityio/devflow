@@ -175,3 +175,12 @@ test('P3 a port-held ran=false note with PID and command reaches the PR body and
   assert.ok(ship.includes(note), ship);
   assert.match(ship, /- Risk: .*PID 44806/);
 });
+
+test('A1 accept reads the first serve line, reports a held port and polls the printed url', () => {
+  const accept = fs.readFileSync(path.join(__dirname, '..', 'skills', 'accept', 'SKILL.md'), 'utf8');
+  const line = accept.split('\n').find((text) => text.includes('lock serve --name verify'));
+  assert.match(line, /first JSON line/i);
+  assert.match(line, /portInUse/);
+  assert.match(line, /PID and command/);
+  assert.match(line, /url from that line/);
+});
