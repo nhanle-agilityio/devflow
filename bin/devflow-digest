@@ -5,7 +5,9 @@ const USAGE = `Usage: devflow-digest < digest.json
 
 Reads a JSON object with an epic number and local date (YYYY-MM-DD).
 Optional fields: waitingPrs, decisions, bugs, waiting, doneToday, cost, warnings.
-Prints the daily digest as Markdown. Exits 1 on invalid input.`;
+Prints the daily digest as Markdown. When every section is empty and there are no warnings,
+prints {"ok":true,"skip":true,"reason":"nothing to report"} instead and no Markdown.
+Exits 1 on invalid input.`;
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isNumber = (value) => Number.isSafeInteger(value) && value > 0;
@@ -36,6 +38,15 @@ function linkedTitle({ number, url, title }) {
 function section(title, items) {
   const body = items.length ? items.map((item) => `- ${item}`).join('\n') : 'None';
   return `### ${title}\n\n${body}`;
+}
+
+// True when no section would list anything and there are no warnings. Call it on validated input.
+function isEmptyDigest(input) {
+  const has = (key) => Array.isArray(input[key]) && input[key].length > 0;
+  const done = input.doneToday || {};
+  return !(has('waitingPrs') || has('bugs') || has('waiting') || has('cost') || has('warnings')
+    || (Array.isArray(input.decisions) && input.decisions.some((d) => d.needsReview))
+    || (Array.isArray(done.mergedPrs) && done.mergedPrs.length) || (Array.isArray(done.closedIssues) && done.closedIssues.length));
 }
 
 function renderDigest(input) {
@@ -86,14 +97,17 @@ function renderDigest(input) {
 }
 
 if (require.main !== module) {
-  module.exports = { renderDigest };
+  module.exports = { renderDigest, isEmptyDigest };
 } else if (process.argv.length === 3 && ['--help', '-h'].includes(process.argv[2])) {
   console.log(USAGE);
 } else {
   try {
     if (process.argv.length !== 2) throw new Error(USAGE);
     const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
-    console.log(renderDigest(input));
+    const markdown = renderDigest(input);
+    console.log(isEmptyDigest(input)
+      ? JSON.stringify({ ok: true, skip: true, reason: 'nothing to report' })
+      : markdown);
   } catch (error) {
     console.error(`devflow-digest: ${error.message}`);
     process.exitCode = 1;
