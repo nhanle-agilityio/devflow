@@ -31,12 +31,13 @@ test('U1 only matched working sessions hold their issues', () => {
 });
 
 test('U2 the Monitor wakes on changes since it was armed', () => {
-  assert.match(loop, /baseline|snapshot|record[^.]*ids/i, 'record a baseline of working session ids when arming the Monitor');
+  // #232: the wake logic lives in `devflow-run lane watch`; the skill passes it the working session ids at arm time.
+  assert.match(loop, /snapshots/i);
   assert.match(loop, /arm/i);
   assert.match(loop, /ids/i);
   assert.match(loop, /working/i);
-  assert.match(loop, /(?:those|baseline|recorded|snapshot)[^.]*?(?:no longer|stops?|leaves?)[^.]*working/i);
-  assert.match(loop, /new[^.]*devflow-lane-\*[^.]*appear/i);
+  assert.match(loop, /lane watch --sessions <ids>/);
+  assert.match(loop, /new `devflow-lane-\*` session/);
 });
 
 test('U3 each tick acquires and releases the epic lock', () => {
