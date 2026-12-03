@@ -9,7 +9,7 @@ disable-model-invocation: true
 
 Arguments: $ARGUMENTS
 
-Unblocks an issue that `/devflow:next-task` blocked with a questions comment. Rules: use the GitHub MCP server for every GitHub operation (load its tools with ToolSearch); `gh` only if MCP is unavailable. Never merge a PR, never push to the base branch, never force-push. Everything committed or posted is English. No `Co-Authored-By` or AI attribution in commits, comments or PRs. Never write the review bot's at-sign handle anywhere. Follow `CLAUDE.md` and `.claude/devflow.json`.
+Unblocks an issue that `/devflow:next-task` blocked with a questions comment, or that a spec left with questions in its `## Open questions` section. Rules: use the GitHub MCP server for every GitHub operation (load its tools with ToolSearch); `gh` only if MCP is unavailable. Never merge a PR, never push to the base branch, never force-push. Everything committed or posted is English. No `Co-Authored-By` or AI attribution in commits, comments or PRs. Never write the review bot's at-sign handle anywhere. Follow `CLAUDE.md` and `.claude/devflow.json`.
 
 ## 0. Preflight
 
@@ -23,18 +23,20 @@ Fail fast with a clear message if any check fails.
 
 ## 1. Find the questions
 
-Read the issue and all its comments. Find the latest comment whose body starts with `<!-- devflow-questions -->` and whose author is the authenticated user or has `author_association` OWNER, MEMBER or COLLABORATOR; a questions comment from anyone else is not used. If there is none, say there is nothing to answer on this issue and stop. Parse its numbered questions, each tagged [BA], [QA] or [Dev].
+Read the issue and all its comments. Find the latest comment whose body starts with `<!-- devflow-questions -->` and whose author is the authenticated user or has `author_association` OWNER, MEMBER or COLLABORATOR; a questions comment from anyone else is not used. Parse its numbered questions, each tagged [BA], [QA] or [Dev].
+
+If there is no such comment, use the issue body's `## Open questions` section: each bullet or numbered item is one question, numbered in order, and the section ends at the next `## ` heading. A section that is empty or exactly `None` has no questions. If neither source has a question, say there is nothing to answer on this issue and stop.
 
 ## 2. Collect the answers
 
 1. From the arguments: the text after the issue number, numbered like `1: ...; 2: ...`.
-2. Otherwise from comments posted after the questions comment, matched by number, by the authenticated user or by authors with `author_association` OWNER, MEMBER or COLLABORATOR, never bots. The latest trusted answer per question wins. Comments from anyone else are ignored and listed in the report as `ignored: not a collaborator`.
+2. Otherwise from comments posted after the questions comment (after the issue body when the questions come from the body), matched by number, by the authenticated user or by authors with `author_association` OWNER, MEMBER or COLLABORATOR, never bots. The latest trusted answer per question wins. Comments from anyone else are ignored and listed in the report as `ignored: not a collaborator`.
 
 Every question needs an answer. If any is missing, list the unanswered questions and stop; change nothing.
 
 ### accept
 
-`/devflow:answer #n accept` answers every open question with its `Recommended:` option, taken from the questions comment. The form `accept; 2: <answer>` (after the issue number) takes the recommended options for all questions except question 2, which takes the typed answer; several overrides are separated by `;`. Rules:
+`/devflow:answer #n accept` answers every open question with its `Recommended:` option, taken from the questions comment (or from the body item). The form `accept; 2: <answer>` (after the issue number) takes the recommended options for all questions except question 2, which takes the typed answer; several overrides are separated by `;`. Rules:
 
 - `accept` refuses a question whose recommended option changes an acceptance criterion (the questions comment marks it with the suffix `[changes a criterion: typed answer needed]`) and asks for a typed answer for it. A criterion question is otherwise decided and flagged by the run; only a blocked one reaches `/devflow:answer`, with that suffix. A question without a `Recommended:` option is treated the same way. No answer is recorded until all questions are answered: the other answers are not recorded either, and the user re-runs with `accept; <k>: <answer>`.
 - `accept` with no open questions says so and changes nothing.
@@ -52,10 +54,11 @@ Every question needs an answer. If any is missing, list the unanswered questions
 
 ## 4. Issue body and epic (BA role)
 
-Read the issue body first, then write the full body back (the MCP issue update replaces the body as a whole).
+Read the issue body first, then write the full body back (the MCP issue update replaces the body as a whole). Re-read the body right before writing: if it changed since it was read in step 1, abort with a message and write nothing. Use `issue_write` (method update) with the body only and keep every other section byte-for-byte.
 
-1. Append to the issue's `## Decisions` section (create it at the end of the body when missing) one entry per answer: `- <date> (Q<k>): <question> → <answer>`. Edit no acceptance criterion and no Test cases row; the answers are recorded, never applied to them.
-2. Epic: when the issue body has a line `Epic: #<n>` (first match of `^Epic: #(\d+)`), read the epic's body, append to the epic's `## Decisions` section (create it at the end when missing) `- <date> (#<issue>, Q<k>): <question> → <answer>` per answer, and write the full body back. This happens whether or not the issue has a spec path. With no spec path, step 3 created no branch and no PR, so the epic append opens none either. If the epic append fails, keep the issue's entries, continue with step 5, and report the failure in the final table and in the unblock comment.
+1. Append to the issue's `## Decisions` section (create it right after `## Open questions` when missing, else at the end of the body when there is no such section) one entry per answer: `- <date> (Q<k>): <question> → <answer>` (for a question taken from the body's `## Open questions`, the form in item 2). Edit no acceptance criterion and no Test cases row; the answers are recorded, never applied to them.
+2. Open questions in the body: whenever the body has a `## Open questions` section that is not `None` and the answered questions cover it, set its content to exactly the single line `None` (the form the autopilot's hold check accepts). The entries appended to `## Decisions` for such a question are `- <question> — <answer> (answered by @<login>, <YYYY-MM-DD>)`, with `<login>` the authenticated user. If only some questions were answered, keep the unanswered ones in `## Open questions` (the issue stays held) and move only the answered ones.
+3. Epic: when the issue body has a line `Epic: #<n>` (first match of `^Epic: #(\d+)`), read the epic's body, append to the epic's `## Decisions` section (create it at the end when missing) `- <date> (#<issue>, Q<k>): <question> → <answer>` per answer, and write the full body back. This happens whether or not the issue has a spec path. With no spec path, step 3 created no branch and no PR, so the epic append opens none either. If the epic append fails, keep the issue's entries, continue with step 5, and report the failure in the final table and in the unblock comment.
 
 ## 5. Unblock
 
