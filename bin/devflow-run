@@ -942,8 +942,16 @@ function renewLease(name, token) {
     !lease.stopping && leaseOwnerAlive(lease) ? { ...lease, renewedAt: Date.now() } : undefined);
 }
 
+// Why a lease was not released: no lease, another owner's token, or this lease's command group still running.
+function releaseLockResult(name, token) {
+  if (updateLease(name, token, (lease) => groupAlive(lease.group) ? undefined : null)) return { released: true };
+  const held = readLease(name)?.lease;
+  if (!held) return { released: false, reason: 'not-held' };
+  return { released: false, reason: held.token === token ? 'command-running' : 'token-mismatch' };
+}
+
 function releaseLock(name, token) {
-  return updateLease(name, token, (lease) => groupAlive(lease.group) ? undefined : null);
+  return releaseLockResult(name, token).released;
 }
 
 function registerLeaseGroup({ name, token }, group) {
@@ -1078,7 +1086,7 @@ async function runLock([action, ...args]) {
     return result;
   }
   if (!TOKEN.test(token ?? '')) throw new Error('Expected a lock owner --token');
-  if (action === 'release') return { ok: true, acquired: false, released: releaseLock(name, token) };
+  if (action === 'release') return { ok: true, acquired: false, ...releaseLockResult(name, token) };
   if (action === 'renew') return { ok: true, renewed: renewLease(name, token) };
   if (action === 'keep') {
     await keepLease(name, token);
