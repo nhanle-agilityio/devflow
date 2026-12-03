@@ -1383,7 +1383,7 @@ function verifyPrompt(issue, branch, impl, head) {
   const browser =
     verifyCfg.browserTool === 'chrome'
       ? 'Claude in Chrome tools (load them with ToolSearch: query "claude-in-chrome")'
-      : 'the Playwright MCP tools (load them with ToolSearch: query "playwright")'
+      : 'the Playwright MCP tools (load them with ToolSearch: query "playwright"; save screenshots and snapshots outside the repository, by absolute path under the OS temp directory, and delete any `.playwright-mcp/` folder you created before returning)'
   return `Verify issue #${issue.number} on branch ${branch} against the running application. ${MCP_NOTE}
 
 devflow config:
