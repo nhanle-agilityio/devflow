@@ -10,6 +10,8 @@ Arguments: $ARGUMENTS
 
 Run one tick in this order — **sync, comments, ready, dispatch, report**. The epic's plan comment is the checkpoint for the next tick.
 
+**Environment:** commands must run on macOS and Linux. macOS has no `timeout` command: use the Bash tool's timeout parameter, or the helpers' own `--wait` or `--seconds` options. Python snippets must run on Python 3.9: `datetime.timezone.utc`, not `datetime.UTC`, and no 3.10+ syntax. Prefer the devflow helpers over ad-hoc scripts.
+
 ## 0. Preflight
 
 For an existing loop, use `ScheduleWakeup` (1200–1800 seconds) on every tick exit that can be retried, including a transient GitHub MCP error, a dirty checkout, lock contention or an incomplete read. This also applies during preflight, before acquiring the lock. Only a successful epic read can confirm that approval was withdrawn.
