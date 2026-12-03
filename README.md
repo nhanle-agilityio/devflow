@@ -72,7 +72,7 @@ Autopilot refreshes native and body-linked children each tick and again before t
 ## Set up a project
 
 1. Run `/devflow:init` to prepare the config and choose the optional review, merge gate, and mention workflows. If the project base differs from the repository default, land the config and schema PR on the base first, then the workflow and bootstrap PR on the default branch.
-2. Put project conventions in `CLAUDE.md`. Init probes GitHub MCP and generates an allow list using the responding server's prefix. Background sessions need permissions in advance.
+2. Put project conventions in `CLAUDE.md`. Init probes GitHub MCP and generates an allow list using the responding server's prefix. Background sessions need permissions in advance; the list includes the narrow `Bash(claude stop:*)` rule autopilot uses to stop a finished lane session that is still `working`.
 3. Run `/devflow:doctor` and check **Waiting on you** for the next action. Doctor also reports the **Automatically delete head branches** setting.
 4. After a plugin update, run `/devflow:init --upgrade` to review template and config changes. Restart active Autopilot loops to load the updated skill.
 

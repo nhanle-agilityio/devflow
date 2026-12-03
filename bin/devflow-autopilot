@@ -12,12 +12,16 @@ Optional settings: external, labels, autoReady, maxLanes, ignoreHotspots, stallH
 maxAgentCallsPerTick, agentCallsUsed, nextTaskMaxAgentCalls, activeIssues (issues working or blocked lanes hold),
 activeLaneIds (full IDs of working and blocked lane sessions in the repository), membershipComplete, requests,
 unknownLanes (true when sessions cannot be read), epic and unmatchedLanes ([{issues: [{number, epic}]}]),
-orphanMinutes (default 15), recentFailures ([{issue, at}]), retryMinutes (default 30) and baseBranch.
+orphanMinutes (default 15), laneSessions, recentFailures ([{issue, at}]), retryMinutes (default 30) and baseBranch.
+laneSessions ([{id, state, startedAt, worktreeBusy, issues: [{number, finishedAt, activeClaim}]}]) lists working or
+blocked lane sessions with the newest retry or released-claim time per issue (null when none); stopLanes is the
+subset that is working, has a clean or absent worktree, and whose every issue finished after startedAt with no
+active claim. Capacity and activeIssues are unchanged: stop those lanes, then replan with a fresh listing.
 For each issue, reopenedAt is the latest reopen timestamp (null when the full history has none).
 Supply implementing PRs in prs (or a single pr), with mergedAt from an individual read for merged PRs.
 For review children, activeClaim and explicitHold flag holds found in the issue's comments.
 Prints ready issues, running, stalled and orphaned issues, close (issues merged into baseBranch),
-reviewReset (issues and their closed-unmerged PRs), requestActions, dispatch lanes, stacked issues, waiting reasons,
+reviewReset (issues and their closed-unmerged PRs), stopLanes ([{id, issues}]), requestActions, dispatch lanes, stacked issues, waiting reasons,
 warnings, budgetLeft and done as JSON. Exits 1 on invalid input.`;
 
 const DEFAULT_LABELS = {
@@ -97,6 +101,23 @@ function hasUnknownLanes(unmatchedLanes, epic, children) {
   return unknown;
 }
 
+function readLaneSessions(value) {
+  if (!Array.isArray(value)) throw new Error('laneSessions must be an array');
+  return value.map((lane) => {
+    if (!isObject(lane) || typeof lane.id !== 'string' || !lane.id.trim() || typeof lane.state !== 'string'
+      || typeof lane.worktreeBusy !== 'boolean' || !Array.isArray(lane.issues))
+      throw new Error('laneSessions needs entries with an id, a state, worktreeBusy and an issue list');
+    const startedAt = timestamp(lane.startedAt, 'laneSessions startedAt');
+    const issues = lane.issues.map((item) => {
+      if (!isObject(item) || !isPositiveInt(item.number) || typeof item.activeClaim !== 'boolean')
+        throw new Error('laneSessions issues need a positive number and a boolean activeClaim');
+      const finishedAt = item.finishedAt == null ? null : timestamp(item.finishedAt, 'laneSessions finishedAt');
+      return { number: item.number, finishedAt, activeClaim: item.activeClaim };
+    });
+    return { id: lane.id, state: lane.state, startedAt, worktreeBusy: lane.worktreeBusy, issues };
+  });
+}
+
 function readState(input) {
   if (!isObject(input)) throw new Error('input must be a JSON object');
   const {
@@ -104,7 +125,7 @@ function readState(input) {
     maxAgentCallsPerTick = 20, agentCallsUsed = 0, nextTaskMaxAgentCalls = 0, ignoreHotspots,
     activeIssues = [], activeLaneIds = [], epic, unmatchedLanes, unknownLanes = unmatchedLanes === undefined,
     membershipComplete = true, requests = {},
-    orphanMinutes = 15, recentFailures = [], retryMinutes = 30, baseBranch,
+    orphanMinutes = 15, laneSessions = [], recentFailures = [], retryMinutes = 30, baseBranch,
   } = input;
   const now = timestamp(input.now, 'now');
   if (!Array.isArray(rawChildren) || !Array.isArray(rawExternal)) throw new Error('children and external must be arrays');
@@ -146,8 +167,9 @@ function readState(input) {
   const uncertainLanes = unmatchedLanes === undefined ? false : hasUnknownLanes(unmatchedLanes, epic, children);
   const byNumber = new Map([...children, ...external].map((issue) => [issue.number, issue]));
   if (byNumber.size !== children.length + external.length) throw new Error('duplicate issue number');
+  const lanes = readLaneSessions(laneSessions);
   return {
-    children, byNumber, labels: { ...DEFAULT_LABELS, ...labels }, autoReady, maxLanes, ignoreHotspots,
+    children, byNumber, laneSessions: lanes, labels: { ...DEFAULT_LABELS, ...labels }, autoReady, maxLanes, ignoreHotspots,
     stallBefore: now - stallHours * 3600000, nextTaskMaxAgentCalls,
     activeIssues, activeLaneIds, unknownLanes: unknownLanes || uncertainLanes,
     membershipComplete, requests,
@@ -303,6 +325,14 @@ function planRequests(pending, state) {
   return actions;
 }
 
+// Working lanes whose issues all finished (retry checkpoint or released claim) after the lane started, with no
+// active claim and no busy worktree. Capacity is untouched: the skill stops them, then replans.
+function planStopLanes({ laneSessions }) {
+  return laneSessions.filter((lane) => lane.state === 'working' && !lane.worktreeBusy && lane.issues.length > 0
+    && lane.issues.every((item) => !item.activeClaim && item.finishedAt !== null && item.finishedAt > lane.startedAt))
+    .map((lane) => ({ id: lane.id, issues: lane.issues.map((item) => item.number) }));
+}
+
 function planTick(input) {
   const state = readState(input);
   const { runnable, running, warnings, ...status } = classifyChildren(state);
@@ -317,7 +347,7 @@ function planTick(input) {
   if (state.nextTaskMaxAgentCalls === 0) warnings.push('nextTask.maxAgentCalls is 0 (unlimited per issue).');
   const pending = Object.entries(state.requests).filter(([, request]) => !request.outcome);
   const done = status.done && state.membershipComplete && pending.length === 0;
-  return { ...status, done, running, dispatch, stacked, warnings,
+  return { ...status, done, running, dispatch, stacked, warnings, stopLanes: planStopLanes(state),
     requestActions: planRequests(pending, state), budgetLeft: state.budget - dispatch.length };
 }
 
