@@ -10,7 +10,7 @@ const { BASE, QA, run, prompt } = new Function(
   'require', '__dirname', fixture + '\nreturn { BASE, QA, run, prompt };',
 )(require, __dirname);
 
-const commitCommand = /devflow-run["']?\s+commit\b/;
+const commitCommand = /devflow-run["']?\s+job start commit\b/;
 const cliResult = {
   ok: true,
   commits: [

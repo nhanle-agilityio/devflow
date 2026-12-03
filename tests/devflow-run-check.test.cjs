@@ -91,7 +91,7 @@ test('M1.6 the engine maps check JSON and attributes QA failures', async () => {
     qaFiles: ['tests/a.test.cjs'],
     agentResult(prompt, { label }) {
       if (!label.startsWith('check')) return;
-      assert.match(prompt, /node "\/plugin\/bin\/devflow-run" check/);
+      assert.match(prompt, /node "\/plugin\/bin\/devflow-run" job start check/);
       if (!first) return { ok: true, passed: true, checks: [{ name: 'test', command: BASE.config.checks[0].run, exitCode: 0, timedOut: false }], head: 'a'.repeat(40) };
       first = false;
       return { ok: true, passed: false, checks: [{ name: 'test', command: BASE.config.checks[0].run, exitCode: 1, timedOut: false, outputTail: 'tests/a.test.cjs: failed' }] };
