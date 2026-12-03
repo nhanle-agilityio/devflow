@@ -1031,11 +1031,18 @@ function runCommand(subcommand, options) {
   return `node "${bin}" ${subcommand} ${options.map(shellWord).join(' ')}`
 }
 
+// check and commit can outlast one Bash call, so they run as a background job.
+function jobSteps(subcommand, options, stdin) {
+  const start = runCommand('job', ['start', subcommand, ...options]).trimEnd()
+  const first = stdin ? `\n\`\`\`sh\n${start} <<'DEVFLOW_COMMIT_JSON'\n${stdin}\nDEVFLOW_COMMIT_JSON\n\`\`\`\n` : `\`${start}\``
+  return `run ${first} (prints {"ok":true,"job":"<id>"}), then run \`${runCommand('job', ['wait']).trimEnd()} <id>\` with the Bash tool's timeout parameter set to 600000. While it prints "pending": true, run the same wait command again. Its final JSON, also on exit 1, is the result.`
+}
+
 // Checks that declare a lock share a resource (for example one local database) with other lanes.
 function lockNote() {
   const locked = (cfg.checks || []).filter((c) => c && c.lock)
   if (!locked.length) return ''
-  return `\n\nChecks with a lock: ${locked.map((c) => `${c.name} (lock "${c.lock}")`).join(', ')}: run them only through ${runCommand('check', [])} so the lock is held; never reset or migrate a shared service (database, emulator) by hand.`
+  return `\n\nChecks with a lock: ${locked.map((c) => `${c.name} (lock "${c.lock}")`).join(', ')}: run them only as a job (\`${runCommand('job', ['start', 'check']).trimEnd()}\`, then \`${runCommand('job', ['wait']).trimEnd()} <id>\`, Bash timeout 600000, repeated while "pending": true) so the lock is held; never reset or migrate a shared service (database, emulator) by hand.`
 }
 
 function branchLookup(issue, computed = branchNameFor(issue, branchPattern)) {
@@ -1134,7 +1141,7 @@ If a previous question left a Devflow merge in progress, finish resolving that m
 1. \`git fetch ${remote}\`${parents.length ? ' (at least each parent branch above)' : ''}.
 2. For each parent in the order above (none: skip this step${hasBase && parents.length === 1 ? '; the only parent was merged in the base merge above, so skip this step' : ''}) run \`${runCommand('merge', ['--issue', issue.number, '--ref', remote + '/<branch>'])}\` with the actual parent ref. If a parent branch no longer exists on ${remote}, read its PR with pull_request_read: skip it only if its landing is verified in ${baseRef} for ${repository}. Otherwise return ok=false with the problem. Keep the default merge commit message. Never rebase, never force, never rewrite commits.
 3. If a merge conflicts, resolve it using the linked issues and the spec so that the behaviour of BOTH parents survives; stage files by name and complete the merge with the default message. Do not change anything that is not needed to resolve the conflict.
-${isolated && cfg.worktree?.setup?.length ? `After all merges, ${setupCommand()} On failure return ok=false, setupFailed=true and the failing command in problem.\n` : ''}4. After all merges, run every configured check via \`${runCommand('check', []).trimEnd()}\` and fix only what the integration itself broke:
+${isolated && cfg.worktree?.setup?.length ? `After all merges, ${setupCommand()} On failure return ok=false, setupFailed=true and the failing command in problem.\n` : ''}4. After all merges, run every configured check: ${jobSteps('check', [])} Then fix only what the integration itself broke:
 ${checks}
 ${saveBaseline ? `5. Before child work starts, run \`${runCommand('baseline', ['--save', '--branch', branch])}\` and include the resulting baselineSha. If saving fails, return ok=false with the problem.
 ` : ''}Return integrationSha = the output of \`git rev-parse HEAD\` after all merges, and merged = the ${remote}/<branch> names merged, in order (an empty list when only the base was merged).
@@ -1312,12 +1319,7 @@ ${grouping}
 
 ${guideBlock(guide)}
 
-From the repository root, run the following command. Return its JSON output exactly, including on exit 1.
-\`\`\`sh
-${runCommand('commit', []).trimEnd()} <<'DEVFLOW_COMMIT_JSON'
-${JSON.stringify(payload)}
-DEVFLOW_COMMIT_JSON
-\`\`\``
+From the repository root, ${jobSteps('commit', [], JSON.stringify(payload))} Return it exactly.`
 }
 
 function qaFixPrompt(issue, branch, why, details, qaFiles) {
@@ -1342,10 +1344,9 @@ Return the same structure as the implement stage; "commits" lists only the commi
 
 function checkPrompt(positions) {
   const options = positions ? ['--only', positions.join(',')] : []
-  const command = runCommand('check', options).trimEnd()
   const selected = positions ? `\nSelected check commands for reference: ${JSON.stringify(positions.map((n) => cfg.checks[n - 1].run))}` : ''
-  return `From the repository root, run exactly: \`${command}\`${selected}
-Return its JSON and do nothing else. Preserve outputTail and copy requirement only if emitted by the runner. You may annotate a failure with files inferred from its outputTail.`
+  return `From the repository root, ${jobSteps('check', options)}${selected}
+Return that JSON and do nothing else. Preserve outputTail and copy requirement only if emitted by the runner. You may annotate a failure with files inferred from its outputTail.`
 }
 
 function fixPrompt(issue, branch, why, details, qaFiles, guide, disputed) {
@@ -1383,7 +1384,7 @@ function verifyPrompt(issue, branch, impl, head) {
   const browser =
     verifyCfg.browserTool === 'chrome'
       ? 'Claude in Chrome tools (load them with ToolSearch: query "claude-in-chrome")'
-      : 'the Playwright MCP tools (load them with ToolSearch: query "playwright")'
+      : 'the Playwright MCP tools (load them with ToolSearch: query "playwright"; save screenshots and snapshots outside the repository, by absolute path under the OS temp directory, and delete any `.playwright-mcp/` folder you created before returning)'
   return `Verify issue #${issue.number} on branch ${branch} against the running application. ${MCP_NOTE}
 
 devflow config:
