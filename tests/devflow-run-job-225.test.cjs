@@ -169,3 +169,24 @@ test('T1.2 the lock note points to the job commands', async () => {
   assert.match(impl.prompt, /600000/);
   assert.doesNotMatch(impl.prompt, /devflow-run" check/);
 });
+
+test('T1.3 job start commit keeps a payload that reaches stdin in slow chunks', async (t) => {
+  const { spawn } = require('node:child_process');
+  const cwd = workdir(t);
+  const child = spawn(process.execPath, [bin, 'job', 'start', 'commit'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  let stdout = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  const payload = JSON.stringify({ groups: [], filler: 'x'.repeat(200000) });
+  child.stdin.write(payload.slice(0, 1000));
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  child.stdin.on('error', () => {});
+  child.stdin.end(payload.slice(1000));
+  await exited;
+  const { ok, job } = JSON.parse(stdout);
+  assert.equal(ok, true);
+  const saved = path.join(os.tmpdir(), 'devflow-jobs', job, 'stdin');
+  t.after(() => fs.rmSync(path.dirname(saved), { recursive: true, force: true }));
+  assert.equal(fs.readFileSync(saved, 'utf8'), payload);
+});
