@@ -120,7 +120,7 @@ const stageCalls = (run, prefix) => run.calls.filter(({ label }) => label.starts
 function promptFor(run, prefix) {
   const [call] = stageCalls(run, prefix);
   assert.ok(call, 'expected a ' + prefix + ' call: ' + (run.entry.reason || run.entry.status));
-  return call.prompt;
+  return require('./engine-harness.cjs').expand(call.prompt);
 }
 function noBlock(run) {
   assert.ok(!stageCalls(run, 'blocked').length, 'unexpected block: ' + run.entry.reason);
@@ -129,10 +129,8 @@ function assertRunErrorBug(run) {
   const bugs = run.calls.filter(({ label, prompt }) => /bug/i.test(label) || prompt.includes('<!-- devflow-run-error #7 -->'));
   assert.equal(bugs.length, 1, 'expected one run-error bug call');
 }
-function jsonPayload(prompt, marker) {
-  const start = "<<'" + marker + "'\n";
-  assert.ok(prompt.includes(start), 'missing ' + marker + ' payload');
-  return JSON.parse(prompt.split(start)[1].split('\n' + marker)[0]);
+function jsonPayload(prompt) {
+  return require('./engine-harness.cjs').payloadOf(prompt);
 }
 
 test('P1 every block call names an allowed category', () => {
@@ -167,7 +165,7 @@ test('P3 an unread Plan spec ships with a decision note', async () => {
   noBlock(run);
   const ship = promptFor(run, 'ship');
   assert.match(ship, /decisions:review/);
-  const decisions = jsonPayload(ship, 'DEVFLOW_PR_JSON').decisions.join('\n');
+  const decisions = jsonPayload(ship).decisions.join('\n');
   assert.ok(decisions.includes(spec) || /\bspec\b/i.test(decisions), 'missing decision note about the unread spec');
 });
 
@@ -185,7 +183,7 @@ test('P5 a file changed outside QA ownership joins the code commit', async () =>
   const extra = 'src/extra.js';
   const run = await runIssue({ replies: { plan: { qaFiles: [qaFile] }, qa: { filesChanged: [qaFile, extra] } } });
   noBlock(run);
-  const payload = jsonPayload(promptFor(run, 'commit'), 'DEVFLOW_COMMIT_JSON');
+  const payload = jsonPayload(promptFor(run, 'commit'));
   assert.ok(payload.devFiles.includes(extra), 'devFiles must include ' + extra);
   assert.ok(!payload.qaFiles.includes(extra), 'extra file belongs only in the code commit');
   assert.match(promptFor(run, 'ship'), /decisions:review/);

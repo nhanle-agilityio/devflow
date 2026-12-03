@@ -748,7 +748,7 @@ test('TC11 redRun expands absolute QA paths from the detached QA commit', async 
       qaFiles: [qa],
       devOut: { filesChanged: ['implementation'] },
       agentResult(prompt, { label }) {
-        if (label === 'commit #7') payload = JSON.parse(prompt.split("<<'DEVFLOW_COMMIT_JSON'\n")[1].split('\nDEVFLOW_COMMIT_JSON')[0]);
+        if (label === 'commit #7') payload = require('./engine-harness.cjs').payloadOf(prompt);
       },
     });
     assert.ok(payload);
