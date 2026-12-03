@@ -10,6 +10,8 @@ Arguments: $ARGUMENTS
 
 Run one tick in this order — **sync, comments, ready, dispatch, report**. The epic's plan comment is the checkpoint for the next tick.
 
+**Environment:** commands must run on macOS and Linux. macOS has no `timeout` command: use the Bash tool's timeout parameter, or the helpers' own `--wait` or `--seconds` options. Python snippets must run on Python 3.9: `datetime.timezone.utc`, not `datetime.UTC`, and no 3.10+ syntax. Prefer the devflow helpers over ad-hoc scripts.
+
 ## 0. Preflight
 
 For an existing loop, use `ScheduleWakeup` (1200–1800 seconds) on every tick exit that can be retried, including a transient GitHub MCP error, a dirty checkout, lock contention or an incomplete read. This also applies during preflight, before acquiring the lock. Only a successful epic read can confirm that approval was withdrawn.
@@ -99,9 +101,9 @@ claude -w lane-<n> "/devflow:next-task #a #b --chain --isolated"
 
 **(e) Report.** Update the same comment by ID with `renderPlan(plan)`. Advance `lastTick` to the cutoff after the entire comment window has been processed or its outstanding requests saved. Preserve `lastDigestDate`, the session history and applied or pending requests. Refresh the progress rows for this tick with running and stalled issues, each waiting reason, stacked issues and their parents, actual starts, warnings and the used and remaining agent budget. Reconcile `budgetLeft` for any planned lanes that did not launch. Surface the helper's warning when `nextTask.maxAgentCalls` is 0 (unlimited inside each lane). Report write failures and resume from the last saved checkpoint.
 
-When `lastDigestDate` differs from today's local date or the tick returns `done: true`, read `${CLAUDE_PLUGIN_ROOT}/skills/report/SKILL.md` and follow its `--daily` section for this epic to gather the data and render it with `bin/devflow-digest` (do not invoke `/devflow:report`: it is user-only). The completion tick refreshes the digest even if an earlier tick posted today.
+When `lastDigestDate` differs from today's local date or the tick returns `done: true`, read `${CLAUDE_PLUGIN_ROOT}/skills/report/SKILL.md` and follow its `--daily` section for this epic to gather the data and render it with `bin/devflow-digest` (do not invoke `/devflow:report`: it is user-only). Build the digest's `warnings` only from what this tick read (the current epic, children, PRs and comments, and this tick's own warnings); never copy warnings from earlier digests or from the saved plan, which can list problems that are already resolved. The completion tick refreshes the digest even if an earlier tick posted today. When the helper prints `{"ok":true,"skip":true,...}` (every section empty), post nothing and leave `lastDigestDate` unchanged, so a later tick can post once there is something to report.
 
-Use the digest's date in the first line of the comment, `<!-- devflow-digest YYYY-MM-DD -->`, followed by the rendered Markdown. Read all pages of the epic's comments and find the matching dated marker from autopilot. If it exists, edit that comment in place. Otherwise post the digest on the epic. After the write succeeds, set `lastDigestDate` to the digest's date and save the plan comment by ID. On a failure, report it and retry from the saved plan, checking the dated marker again before posting.
+Use the digest's date in the first line of the comment, `<!-- devflow-digest YYYY-MM-DD -->`, followed by the rendered Markdown. Read all pages of the epic's comments and find the matching dated marker from autopilot. If it exists, edit that comment in place. Otherwise post the digest on the epic. Set `lastDigestDate` to the digest's date only after the digest comment was posted or updated successfully, and then save the plan comment by ID. On a failure, report it and retry from the saved plan, checking the dated marker again before posting.
 
 ## 3. Loop
 
