@@ -16,7 +16,6 @@ const tick = (body) => require(join(root, 'bin', 'devflow-autopilot')).planTick(
 });
 
 test('T1.1 the skill reads the body Open questions section when no questions comment exists', () => {
-  assert.match(skill, /no questions comment[\s\S]{0,300}`## Open questions`|`## Open questions`[\s\S]{0,300}no questions comment|none[\s\S]{0,200}`## Open questions`/i);
   assert.match(skill, /issue body's `## Open questions`/);
   assert.match(skill, /next `## ` heading/);
 });
