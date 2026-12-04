@@ -57,7 +57,9 @@ For a trusted answer to an outstanding question, set `kind: "answer"` and follow
 - For review children, read every page of claim and hold comments. Set `activeClaim` when there is an unreleased active claim and `explicitHold` for unanswered questions or other explicit holds recorded in comments. If those reads are incomplete, set `explicitHold` for this tick, report the failure and retry. The helper also checks blocked and triage labels, `Ready: manual` and open questions in the issue body.
 - Supply `membershipComplete` from discovery and `requests` from the saved plan. Read saved request targets that left the epic as `external` so their outcomes can still be reconciled. Before routing a queued request, reconcile any outcome evidenced by the lane or by the previously targeted PR and follow-up records.
 
-Serialize the input as JSON and run the helper via Bash with a quoted heredoc. Stop the tick on a nonzero exit and show its diagnostic.
+Serialize the input as JSON and run the helper via Bash with a quoted heredoc. Stop the tick on a nonzero exit and show its diagnostic. The helper rejects unknown top-level keys and unknown per-issue keys, and a field such as `prs` at the top level; `prs`, `pr`, `reopenedAt`, `activeClaim` and the other issue fields go on each child. If it exits 1, fix the input, rerun it and report the error; never plan by hand.
+
+Every wait, hold, stall, orphan or dispatch the tick reports must come from this tick's `devflow-autopilot` output, quoting the helper's reason text. Never infer a wait from dependencies, labels or an earlier tick without running the helper in this tick.
 
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-autopilot" <<'JSON'

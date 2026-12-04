@@ -6,7 +6,7 @@ const { planLanes } = require('./devflow-lanes');
 const PLAN_MARKER = '<!-- devflow-autopilot-plan -->';
 const USAGE = `Usage: devflow-autopilot < state.json
 
-Reads planTick input as JSON on stdin. For example:
+Reads planTick input as JSON on stdin. Unknown top-level or per-issue keys are rejected (exit 1). For example:
 {"now":"2026-11-26T10:00:00Z","children":[{"number":1,"state":"open","labels":["agent:ready"],"body":"","hotspots":[],"dependsOn":[],"lastActivity":null,"pr":null}]}
 Optional settings: external, labels, autoReady, maxLanes, ignoreHotspots, stallHours,
 maxAgentCallsPerTick, agentCallsUsed, nextTaskMaxAgentCalls, activeIssues (issues working or blocked lanes hold),
@@ -18,7 +18,7 @@ blocked lane sessions with the newest retry or released-claim time per issue (nu
 subset that is working, has a clean or absent worktree, and whose every issue finished after startedAt with no
 active claim. Capacity and activeIssues are unchanged: stop those lanes, then replan with a fresh listing.
 For each issue, reopenedAt is the latest reopen timestamp (null when the full history has none).
-Supply implementing PRs in prs (or a single pr), with mergedAt from an individual read for merged PRs.
+Supply implementing PRs per child issue in prs (or a single pr), never at the top level, with mergedAt from an individual read for merged PRs.
 For review children, activeClaim and explicitHold flag holds found in the issue's comments.
 Prints ready issues, running, stalled and orphaned issues, close (issues merged into baseBranch),
 reviewReset (issues and their closed-unmerged PRs), stopLanes ([{id, issues}]), requestActions, dispatch lanes, stacked issues, waiting reasons,
@@ -48,8 +48,31 @@ function validatePR(pr, number) {
   if (pr.mergedAt != null) timestamp(pr.mergedAt, `PR #${pr.number} mergedAt`);
 }
 
+const TOP_LEVEL_KEYS = new Set([
+  'now', 'children', 'external', 'labels', 'autoReady', 'maxLanes', 'stallHours', 'maxAgentCallsPerTick',
+  'agentCallsUsed', 'nextTaskMaxAgentCalls', 'ignoreHotspots', 'activeIssues', 'activeLaneIds', 'epic',
+  'unmatchedLanes', 'unknownLanes', 'membershipComplete', 'requests', 'orphanMinutes', 'laneSessions',
+  'recentFailures', 'retryMinutes', 'baseBranch',
+]);
+const SHARED_ISSUE_KEYS = ['number', 'state', 'labels', 'pr', 'prs', 'reopenedAt'];
+const CHILD_ONLY_KEYS = ['body', 'hotspots', 'dependsOn', 'lastActivity', 'activeClaim', 'explicitHold'];
+const CHILD_KEYS = new Set([...SHARED_ISSUE_KEYS, ...CHILD_ONLY_KEYS]);
+const EXTERNAL_KEYS = new Set(SHARED_ISSUE_KEYS);
+
+function checkTopLevelKeys(input) {
+  for (const key of Object.keys(input)) {
+    if (TOP_LEVEL_KEYS.has(key)) continue;
+    if (CHILD_KEYS.has(key)) throw new Error(`"${key}" belongs on each child issue, not at the top level`);
+    throw new Error(`unknown top-level key "${key}"`);
+  }
+}
+
 function validateIssue(issue, child) {
   if (!isObject(issue) || !isPositiveInt(issue.number)) throw new Error('expected a positive issue number');
+  const allowed = child ? CHILD_KEYS : EXTERNAL_KEYS;
+  for (const key of Object.keys(issue)) {
+    if (!allowed.has(key)) throw new Error(`#${issue.number} has unknown key "${key}"`);
+  }
   const { number, state, pr, prs } = issue;
   if (!['open', 'closed'].includes(state) || !isStringList(issue.labels))
     throw new Error(`#${number} needs an open or closed state and a list of labels`);
@@ -120,6 +143,7 @@ function readLaneSessions(value) {
 
 function readState(input) {
   if (!isObject(input)) throw new Error('input must be a JSON object');
+  checkTopLevelKeys(input);
   const {
     children: rawChildren, external: rawExternal = [], labels = {}, autoReady = 'off', maxLanes = 3, stallHours = 12,
     maxAgentCallsPerTick = 20, agentCallsUsed = 0, nextTaskMaxAgentCalls = 0, ignoreHotspots,
