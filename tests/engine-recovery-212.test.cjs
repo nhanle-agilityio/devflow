@@ -84,7 +84,7 @@ const checkResult = (checks, failure, outputTail = '', head = a) => ({
   checks: checks.map(({ name, run }, index) => ({ name, command: run, exitCode: index + 1 === failure ? 1 : 0, timedOut: false,
     durationMs: 1, outputTail: index + 1 === failure ? outputTail : '' })),
 });
-const payload = ({ prompt }) => JSON.parse(prompt.split("<<'DEVFLOW_PR_JSON'\n")[1].split('\nDEVFLOW_PR_JSON')[0]);
+const payload = ({ prompt }) => require('./engine-harness.cjs').payloadOf(prompt);
 
 test('EN-T1 rebuilds before retrying a failed check, even with duplicate names', async () => {
   const checks = [{ name: 'test', run: 'build' }, { name: 'test', run: 'test artifact' }, { name: 'end', run: 'check other' }];

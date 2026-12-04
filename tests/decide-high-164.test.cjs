@@ -184,9 +184,7 @@ test('A3.7 the issue and PR record the answer for human review without editing a
     line.includes(answer) && /needs human review/i.test(line)), 'the issue decision line carries the answer and review flag');
 
   const ship = stagePrompt(calls, 'ship #1');
-  const payload = ship.match(/<<'DEVFLOW_PR_JSON'\n([\s\S]*?)\nDEVFLOW_PR_JSON/);
-  assert.ok(payload, 'the ship prompt contains the PR renderer payload');
-  assert.ok(JSON.parse(payload[1]).decisions.some((line) =>
+  assert.ok(require('./engine-harness.cjs').payloadOf(ship).decisions.some((line) =>
     line.includes(answer) && /needs human review/i.test(line)), 'the PR decision line carries the answer and review flag');
 
   const editCriteria = /\b(?:edit|change|update|modify|rewrite|replace|amend)\s+(?:(?:the|issue(?:'s)?|body|section)\s+)*[`"']*(?:##\s+)?acceptance criteria\b/i;

@@ -11,6 +11,8 @@ Arguments: $ARGUMENTS
 
 This skill is only the entry point. The work is done by the `devflow:next-task-engine` workflow. Running this command is the user's opt-in to run that workflow.
 
+**Environment:** commands must run on macOS and Linux. macOS has no `timeout` command: use the Bash tool's timeout parameter, or the helpers' own `--wait` or `--seconds` options. Python snippets must run on Python 3.9: `datetime.timezone.utc`, not `datetime.UTC`, and no 3.10+ syntax. Prefer the devflow helpers over ad-hoc scripts.
+
 ## 1. Preflight
 
 Fail fast with a clear message if any check fails; do not start the workflow.
@@ -67,6 +69,8 @@ Call the Workflow tool with name `devflow:next-task-engine` and this `args` obje
 Fill `config` with the full parsed config object, and the other values from steps 1 and 2. For the execution call in isolated mode, pass only the retained issue IDs as `issues`, keep the original `limit`, and pass their `isolatedBranches` map as a JSON object. Omit the map for the planning call and for non-isolated runs. Use today's local date from `date +%Y-%m-%d` as `runDate` so the Workflow can date `## Decisions` lines. Set `pluginRoot` to the plugin directory. The Review stage's scan agent runs the standalone `bin/devflow-scan` CLI from that path in the checkout and returns its JSON output. A missing `pluginRoot` prevents the scan and raises the PR to `risk:high`.
 
 ## 4. Report
+
+In lane mode (a session started by Dispatch or Autopilot), before the report and the notification, stop every background task and Monitor this session started with TaskStop (load it with ToolSearch `select:TaskStop` if deferred) and leave none running: a leftover one keeps the session `working` after the run ended.
 
 Isolated mode first: when the session started in the selected holder, retain the worktree and report its path. When the session entered it through EnterWorktree and no result has `preserveWorktree: true`, `MERGE_HEAD` is absent, the worktree has no uncommitted changes (`git status --porcelain` empty) and every branch with commits is pushed, call ExitWorktree, run `git worktree remove <path>`, then delete each branch the run created that has no commits beyond `<remote>/<baseBranch>` (check with `git log --oneline <remote>/<baseBranch>..<branch>`) with `git branch -d <branch>` (never `-D`; if `-d` refuses, leave the branch and report it). A branch with no commits beyond the base holds no work, so deleting it is safe and lets a re-run check it out in a new worktree. If a worktree entered through EnterWorktree still contains changes or unpushed commits, call ExitWorktree and keep it; tell the user its path, the reason and any stash or merge recovery path.
 

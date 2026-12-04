@@ -11,6 +11,8 @@ Idea: $ARGUMENTS
 
 Designed for a cloud session on the repo; works locally too. Rules for this skill: all committed content is in English; no `Co-Authored-By` or AI attribution in commits or PRs; never write the review bot's at-sign handle into issues or PRs; use the GitHub MCP server for GitHub operations (load its tools with ToolSearch). Never merge anything.
 
+Never print, quote or cat `.env*`, key or credential files or secret values. To learn which settings exist, list key names only (for example `sed 's/=.*//' .env`). Never put secret values in issues, specs, PRs or comments.
+
 `--file` (anywhere in the arguments, removed before the rest is read as the idea or brief path) selects `--file` mode. Without it the skill runs in epic mode. If the rest of `$ARGUMENTS` is empty, ask for the idea. If it is a path, read that file as the brief.
 
 Two modes share steps 1 and 2:
@@ -68,6 +70,7 @@ Run the spec review defined in "Review of the draft (both modes)" below on the d
 1. For each title, search existing issues (open and closed) for an exact match of the trimmed, case-sensitive title: epic `[<slug>] <title>`, sub-issues `[<slug>] T<n>: <task title>`. Reuse a match as it is: do not edit its body, labels or state (the one exception is a reused epic's Tasks table, which E7 fills with the issue numbers). Create only what is missing, so a re-run after a partial failure makes no duplicates.
 2. Create the epic with label `type:epic` only: no ready label and no risk label.
 3. Create the sub-issues in dependency order so `Depends on` lines use real numbers and `Epic: #<epic>` the real epic number. Labels per sub-issue: `labels.riskLow` or `labels.riskHigh` per the task's risk, `labels.e2e` when the task needs e2e, and `type:<type>`. Never add the ready label during creation. A human can set it directly, or approve the epic for configured auto-readying with `/devflow:approve`. Adding a missing label creates it.
+4. After creating them, re-read each issue's labels from GitHub and report those labels in the final message, never the intended ones; if they differ from what was intended, say so.
 
 ### E6. Link
 
@@ -136,6 +139,7 @@ Run only after the PR is verified merged.
    - Labels: `labels.ready` (this mode only, after any required human step), plus `labels.riskLow` or `labels.riskHigh` per the task's risk, plus `labels.e2e` when the task needs e2e, plus `type:<type>`. Adding a missing label creates it.
    - If a human must act before work starts, write a standalone `Ready: manual` line, explain the step in Context and leave the ready label for the human to add afterwards.
    - Fill the template's Risk line (level and reason), Hotspots and `## Open questions` (the deferred questions that affect the task, from the spec's Risks and unknowns, else `None`).
+   - After creating them, re-read each issue's labels from GitHub and report those labels in the final message, never the intended ones; if they differ from what was intended, say so.
 3. Comment on the spec PR with the list of created issues.
 4. Then the final message below.
 

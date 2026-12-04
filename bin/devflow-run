@@ -8,17 +8,25 @@
 //        devflow-run worktree setup
 //        devflow-run worktree launch --path <path> --branch <branch> --lane <n> --issues <n,...> [--plugin-dir <dir>]
 //        devflow-run lane launch --token <token> --lane <n> --issues <n,...> --max-lanes <n> [--path <path> --branch <branch>] [--plugin-dir <dir>]
+//        devflow-run lane watch --sessions <id,...> [--base <branch>] [--seconds <n>] [--interval <n>]
 //        devflow-run merge --issue <n> --ref <ref>
 //        devflow-run baseline --save --branch <branch>
 //        devflow-run restore --to <branch>
 //        devflow-run commit < payload.json   (paths may be absolute under the repository root; optional testLock
 //                                             names a lock held during the red check)
 //        devflow-run push --branch <branch> [--remote origin] [--head <sha>] [--expected-remote-head <sha> --retry-commit <sha>]
-//        devflow-run pr-body [--template <path>] < payload.json
+//        devflow-run commit [--payload-b64 <base64 of the JSON>]   (without the option the payload is read on stdin)
+//        devflow-run pr-body [--template <path>] [--payload-b64 <base64>] [--stack-line <text>] [--out-of-scope <item>]... [< payload.json]
+//                 (--stack-line, which may be empty, replaces the payload's stackLine; --out-of-scope, repeated, replaces outOfScope)
 //        devflow-run lock acquire --name <name> [--wait <seconds>] [--owner-pid <pid> | --supervise]
 //        devflow-run lock release|renew --name <name> --token <token>
 //        devflow-run lock serve|stop --name verify --token <token>
 //        devflow-run park --issue <n> --stage <stage>   (stashes uncommitted work as "devflow #<n> blocked at <stage>")
+//        devflow-run job start check|commit [args...]   (commit takes --payload-b64 or reads its payload on stdin; prints {"ok":true,"job":"<id>"} at once)
+//        devflow-run job wait <id> [--seconds <1-540>]  (prints the command's own JSON and exit code, or {"ok":true,"pending":true,"job":"<id>"}: wait again)
+// lane watch: the only command the autopilot Monitor runs. Prints one JSON line and exits 0 on the first event
+//   ({"event":"lane","id","state":"done|failed|stopped|absent"}, {"event":"new-lane","id","name"},
+//   {"event":"base-moved","base","from","to"}) or at --seconds ({"event":"timeout"}); exits 1 after two failed listings in a row.
 // check: a check with "lock": "<name>" holds that lock while it runs.
 // Prints one JSON object. Exit 1 means the operation could not run.
 
@@ -314,8 +322,78 @@ function startLane(options, cwd, sessionId) {
     `/devflow:next-task ${issues} --chain --isolated`], { cwd, encoding: 'utf8', timeout: 30000 });
 }
 
+async function watchLanes(args) {
+  const options = optionsFor(args, ['sessions', 'base', 'seconds', 'interval']);
+  const wanted = (options.sessions ?? '').split(',').map((id) => id.trim()).filter(Boolean);
+  if (!wanted.length) throw new Error('Expected --sessions <full or short session id,...>');
+  const seconds = options.seconds === undefined ? 1500 : Number(options.seconds);
+  const interval = options.interval === undefined ? 30 : Number(options.interval);
+  if (!Number.isFinite(seconds) || seconds < 1 || seconds > 3000) throw new Error('Expected --seconds between 1 and 3000');
+  if (!Number.isFinite(interval) || interval < 1) throw new Error('Expected --interval of at least 1 second');
+  let remote = 'origin';
+  try {
+    remote = readConfig(CONFIG_PATH).github?.remote ?? 'origin';
+  } catch { /* no config: the default remote */ }
+  const base = options.base === undefined ? null : checkRefName(options.base);
+  const baseSha = () => {
+    const out = execFileSync('git', ['ls-remote', '--', remote, `refs/heads/${base}`], { encoding: 'utf8', timeout: 30000 });
+    return out.split(/\s/, 1)[0];
+  };
+  // Read the worktrees on every poll: a lane can start in a worktree added after the watch began.
+  const worktrees = () => git('worktree', 'list', '--porcelain', '-z').split('\0\0')
+    .filter(Boolean).map((entry) => canonicalPath(entry.split('\0', 1)[0].slice('worktree '.length)));
+  const inRepo = (trees, cwd) => trees.some((tree) => cwd === tree || cwd.startsWith(tree + path.sep));
+  const fullId = (entry) => entry.sessionId || entry.id;
+  const matches = (entry, id) => entry.sessionId === id || entry.id === id || entry.sessionId?.startsWith(id) ||
+    (!entry.sessionId && id.startsWith(entry.id));
+  const lanes = (listing) => {
+    const trees = worktrees();
+    return listing.filter((entry) => entry.name?.startsWith('devflow-lane-') && inRepo(trees, canonicalPath(entry.cwd)));
+  };
+  const emit = (event) => process.stdout.write(JSON.stringify(event) + '\n');
+
+  const known = new Map(wanted.map((id) => [id, id]));
+  const first = claudeSessions();
+  const existing = new Set(lanes(first).map(fullId));
+  let from = base ? baseSha() : null;
+  const check = (listing) => {
+    for (const id of wanted) {
+      const entry = listing.find((candidate) => matches(candidate, id));
+      if (!entry) return { event: 'lane', id: known.get(id), state: 'absent' };
+      known.set(id, fullId(entry));
+      if (['done', 'failed', 'stopped'].includes(entry.state)) return { event: 'lane', id: fullId(entry), state: entry.state };
+    }
+    const fresh = lanes(listing).find((entry) => !existing.has(fullId(entry)));
+    return fresh ? { event: 'new-lane', id: fullId(fresh), name: fresh.name } : null;
+  };
+  let event = check(first);
+  const deadline = Date.now() + seconds * 1000;
+  let failures = 0;
+  while (!event) {
+    if (Date.now() >= deadline) event = { event: 'timeout' };
+    else {
+      await delay(Math.min(interval * 1000, Math.max(0, deadline - Date.now())));
+      try {
+        const listing = claudeSessions();
+        failures = 0;
+        event = check(listing);
+        if (!event && base) {
+          const to = baseSha();
+          if (from && to !== from) event = { event: 'base-moved', base, from, to };
+          else from = to || from;
+        }
+      } catch (error) {
+        if (++failures >= 2) throw new Error(`Cannot read the Claude session listing: ${error.message}`);
+      }
+    }
+  }
+  emit(event);
+  return null;
+}
+
 function runLane([action, ...args]) {
-  if (action !== 'launch') throw new Error('Expected lane launch');
+  if (action === 'watch') return watchLanes(args);
+  if (action !== 'launch') throw new Error('Expected lane launch or lane watch');
   const options = optionsFor(args, ['token', 'lane', 'issues', 'max-lanes', 'path', 'branch', 'plugin-dir']);
   const maxLanes = Number(options['max-lanes']);
   if (!Number.isSafeInteger(maxLanes) || maxLanes < 1) throw new Error('Expected a positive lane limit');
@@ -700,12 +778,36 @@ function runPush(args) {
   return { ok: true, branch, remote, pushed: true };
 }
 
+// A payload comes as one base64 argument (no heredoc or pipe needed) or, without it, on stdin (fd 0).
+function readPayload(b64) {
+  if (b64 === undefined) return JSON.parse(fs.readFileSync(0, 'utf8'));
+  if (!b64 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || b64.length % 4 !== 0) throw new Error('Invalid payload: --payload-b64 is not valid base64');
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(b64, 'base64'));
+  } catch {
+    throw new Error('Invalid payload: --payload-b64 is not valid UTF-8');
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error('Invalid payload: --payload-b64 is not valid JSON');
+  }
+}
+
 function runPrBody(args) {
-  const { template } = optionsFor(args, ['template']);
+  const { template, 'payload-b64': payloadB64, 'stack-line': stackOverride, 'out-of-scope': outOfScopeOverride } =
+    parseArgs({ args, options: {
+      template: { type: 'string' }, 'payload-b64': { type: 'string' }, 'stack-line': { type: 'string' },
+      'out-of-scope': { type: 'string', multiple: true },
+    } }).values;
+  const given = readPayload(payloadB64);
+  if (stackOverride !== undefined) given.stackLine = stackOverride;
+  if (outOfScopeOverride) given.outOfScope = outOfScopeOverride;
   const {
     issue, type, scope, summary, how, riskLine, stackLine, isFix, rootCause, tests, checks,
     verification, manualChecks, reviewNotes, openFindings, decisions, assumptions, outOfScope, reviewTrace, runMarker, closes,
-  } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  } = given;
   const isLine = (value) => typeof value === 'string' && !/[\r\n]/.test(value);
   if (!isLine(issue?.title) || !isLine(type) || !isLine(scope) || !isLine(runMarker) ||
       !Array.isArray(reviewTrace) || reviewTrace.length !== 3 || !reviewTrace.every(isLine) ||
@@ -791,13 +893,14 @@ async function checkRed(sha, setup, testCommand, lease) {
   }
 }
 
-async function runCommit() {
+async function runCommit(args = []) {
+  const { 'payload-b64': payloadB64 } = optionsFor(args, ['payload-b64']);
   const config = readConfig(CONFIG_PATH);
   const protectedName = protectedMatcher(config);
   const branch = git('symbolic-ref', 'HEAD').trimEnd().replace(/^refs\/heads\//, '');
   if (protectedName(branch)) throw new Error(`Refusing protected branch ${branch}`);
 
-  const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const payload = readPayload(payloadB64);
   const { scope, type, title, qaFiles: rawQa, devFiles: rawDev, separate, testCommand, setup, testLock } = payload;
   const nonEmptyString = (value) => typeof value === 'string' && !!value.trim();
   const stringList = (value) => Array.isArray(value) && value.every(nonEmptyString);
@@ -943,8 +1046,16 @@ function renewLease(name, token) {
     !lease.stopping && leaseOwnerAlive(lease) ? { ...lease, renewedAt: Date.now() } : undefined);
 }
 
+// Why a lease was not released: no lease, another owner's token, or this lease's command group still running.
+function releaseLockResult(name, token) {
+  if (updateLease(name, token, (lease) => groupAlive(lease.group) ? undefined : null)) return { released: true };
+  const held = readLease(name)?.lease;
+  if (!held) return { released: false, reason: 'not-held' };
+  return { released: false, reason: held.token === token ? 'command-running' : 'token-mismatch' };
+}
+
 function releaseLock(name, token) {
-  return updateLease(name, token, (lease) => groupAlive(lease.group) ? undefined : null);
+  return releaseLockResult(name, token).released;
 }
 
 function registerLeaseGroup({ name, token }, group) {
@@ -1079,7 +1190,7 @@ async function runLock([action, ...args]) {
     return result;
   }
   if (!TOKEN.test(token ?? '')) throw new Error('Expected a lock owner --token');
-  if (action === 'release') return { ok: true, acquired: false, released: releaseLock(name, token) };
+  if (action === 'release') return { ok: true, acquired: false, ...releaseLockResult(name, token) };
   if (action === 'renew') return { ok: true, renewed: renewLease(name, token) };
   if (action === 'keep') {
     await keepLease(name, token);
@@ -1306,8 +1417,102 @@ function runPark(args) {
   return { ok: true, stashed, message, ...(recoveryPath ? { recoveryPath } : {}) };
 }
 
+// Long runs (check, commit) outlast one agent Bash call, so they run as a detached job the agent waits on.
+const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const JOB_SUBCOMMANDS = ['check', 'commit'];
+const MAX_WAIT_SECONDS = 540;
+
+const jobDir = (id) => path.join(os.tmpdir(), 'devflow-jobs', id);
+
+function jobId(id) {
+  if (!JOB_ID.test(id || '')) throw new Error(`Unknown job: ${id ?? '(missing)'}`);
+  return id;
+}
+
+function writeAtomic(file, text) {
+  const temporary = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, text);
+  fs.renameSync(temporary, file);
+}
+
+function runJob([subcommand, ...args]) {
+  if (!JOB_SUBCOMMANDS.includes(subcommand)) {
+    throw new Error('Usage: devflow-run job start check|commit [args...] | job wait <job> [--seconds <1-540>]');
+  }
+  // Only commit takes a payload, and --payload-b64 carries it in the arguments. Without it, read fd 0 directly,
+  // never through process.stdin, which makes a pipe non-blocking and cuts off a payload that arrives in several writes.
+  const stdin = subcommand === 'commit' && !args.some((arg) => arg === '--payload-b64' || arg.startsWith('--payload-b64='))
+    ? fs.readFileSync(0, 'utf8') : '';
+  const id = randomUUID();
+  const dir = jobDir(id);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(dir, 'job.json'), JSON.stringify({ cwd: process.cwd(), subcommand, args }));
+  fs.writeFileSync(path.join(dir, 'stdin'), stdin);
+  const runner = spawn(process.execPath, [__filename, 'job', 'run', id], { detached: true, stdio: 'ignore' });
+  runner.unref();
+  if (runner.pid) fs.writeFileSync(path.join(dir, 'pid'), String(runner.pid));
+  return { ok: true, job: id };
+}
+
+// Internal: runs inside the detached process and records the child's exit code and stdout for `job wait`.
+function runJobProcess([id]) {
+  const dir = jobDir(jobId(id));
+  fs.writeFileSync(path.join(dir, 'pid'), String(process.pid));
+  const { cwd, subcommand, args } = JSON.parse(fs.readFileSync(path.join(dir, 'job.json'), 'utf8'));
+  const child = spawnSync(process.execPath, [__filename, subcommand, ...args], {
+    cwd, input: fs.readFileSync(path.join(dir, 'stdin')), encoding: 'utf8', maxBuffer: 1024 * 1024 * 1024,
+  });
+  const exitCode = typeof child.status === 'number' ? child.status : 1;
+  writeAtomic(path.join(dir, 'result.json'), JSON.stringify({
+    exitCode, stdout: child.stdout || '', stderr: (child.stderr || (child.error ? child.error.message : '')).slice(-4000),
+  }));
+  return undefined;
+}
+
+async function waitJob([id, ...rest]) {
+  const dir = jobDir(jobId(id));
+  let seconds = MAX_WAIT_SECONDS;
+  if (rest.length) {
+    if (rest.length !== 2 || rest[0] !== '--seconds' || !/^\d+$/.test(rest[1]) || Number(rest[1]) < 1 || Number(rest[1]) > MAX_WAIT_SECONDS) {
+      throw new Error(`Expected --seconds as an integer from 1 to ${MAX_WAIT_SECONDS}`);
+    }
+    seconds = Number(rest[1]);
+  }
+  if (!fs.existsSync(dir)) throw new Error(`Unknown job: ${id}`);
+  const resultFile = path.join(dir, 'result.json');
+  const alive = () => {
+    try { process.kill(Number(fs.readFileSync(path.join(dir, 'pid'), 'utf8')), 0); return true; } catch (error) {
+      return error.code === 'EPERM' || error.code === 'ENOENT';
+    }
+  };
+  const deadline = Date.now() + seconds * 1000;
+  for (;;) {
+    if (fs.existsSync(resultFile)) {
+      const { exitCode, stdout, stderr } = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+      fs.rmSync(dir, { recursive: true, force: true });
+      process.stdout.write(stdout || JSON.stringify({ ok: false, error: `Job ${id} produced no output${stderr ? `: ${stderr}` : ''}` }) + '\n');
+      process.exitCode = exitCode;
+      return undefined;
+    }
+    if (!alive() && !fs.existsSync(resultFile)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return { ok: false, error: `Job ${id} ended without a result` };
+    }
+    if (Date.now() >= deadline) return { ok: true, pending: true, job: id };
+    await delay(500);
+  }
+}
+
+function jobCommand([action, ...rest]) {
+  if (action === 'start') return runJob(rest);
+  if (action === 'wait') return waitJob(rest);
+  if (action === 'run') return runJobProcess(rest);
+  throw new Error('Usage: devflow-run job start check|commit [args...] | job wait <job> [--seconds <1-540>]');
+}
+
 async function main([subcommand, ...options]) {
-  if (subcommand === 'commit' && !options.length) return runCommit();
+  if (subcommand === 'job') return jobCommand(options);
+  if (subcommand === 'commit') return runCommit(options);
   if (subcommand === 'lock') return runLock(options);
   if (subcommand === 'branch') return runBranch(options);
   if (subcommand === 'worktree') return runWorktree(options);

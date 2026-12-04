@@ -45,7 +45,7 @@ After a merge, run accept, report, or release as needed.
 | `/devflow:sync` | Update PR branches, retarget stacked PRs, and address review threads. |
 | `/devflow:answer` | Record answers under `## Decisions` (questions come from the questions comment or the issue body's `## Open questions`, which is set to `None`) and set a blocked issue ready again. |
 | `/devflow:accept` | Check merged work against its criteria. Use `/devflow:accept #<n>` for an epic. |
-| `/devflow:report` | Publish a trace with metrics. Use `/devflow:report #<n>` for an epic. Use `--daily [#epic]` to print a daily digest for one epic or every open approved epic. |
+| `/devflow:report` | Publish a trace with metrics. Use `/devflow:report #<n>` for an epic. Use `--daily [#epic]` to print a daily digest for one epic or every open approved epic; an epic with nothing to report prints a one-line note (the autopilot posts no digest then). |
 | `/devflow:doctor` | Check setup, stale claims, and merged branches. Use `--fix` for confirmed repairs. |
 | `/devflow:release` | Draft a GitHub release from a spec, everything since a tag, or all merged work. |
 
@@ -57,7 +57,7 @@ With `/devflow:dispatch`, linear dependency links share a lane. Hub children (se
 
 After approval, run `/devflow:autopilot #<epic>` to sync PRs, apply collaborator answers and start eligible lanes. The epic's plan comment shows waiting reasons, stalled work and the remaining agent budget. Run the command again after an interruption to resume from that comment. Init and Doctor check issue event access for Sync conflict holds and Autopilot reopen history. If the selected GitHub MCP server lacks an event tool, authenticate `gh` for the project repository. Dispatch and Autopilot resume an idle lane in its existing worktree. A paused lane keeps its worktree.
 
-Autopilot refreshes native and body-linked children each tick and again before the final report. Each working or blocked lane session in the repository uses one slot, and a ready dependency chain can run in one lane. The Monitor wakes the loop on lane changes, including fast completions detected before it arms. Temporary preflight failures schedule another tick. Autopilot keeps trusted requests in the plan and hands queued requests on review issues to Sync for the existing PR. If the PR merges before a request is applied, Autopilot records a linked follow-up.
+Autopilot refreshes native and body-linked children each tick and again before the final report. Each working or blocked lane session in the repository uses one slot, and a ready dependency chain can run in one lane. The Monitor runs `devflow-run lane watch`, which wakes the loop on lane changes or a moved base branch, including fast completions detected before it arms. Temporary preflight failures schedule another tick. Autopilot keeps trusted requests in the plan and hands queued requests on review issues to Sync for the existing PR. If the PR merges before a request is applied, Autopilot records a linked follow-up.
 
 ## Install
 
@@ -72,7 +72,7 @@ Autopilot refreshes native and body-linked children each tick and again before t
 ## Set up a project
 
 1. Run `/devflow:init` to prepare the config and choose the optional review, merge gate, and mention workflows. If the project base differs from the repository default, land the config and schema PR on the base first, then the workflow and bootstrap PR on the default branch.
-2. Put project conventions in `CLAUDE.md`. Init probes GitHub MCP and generates an allow list using the responding server's prefix. Background sessions need permissions in advance.
+2. Put project conventions in `CLAUDE.md`. Init probes GitHub MCP and generates an allow list using the responding server's prefix. Background sessions need permissions in advance; the list includes the narrow `Bash(claude stop:*)` rule autopilot uses to stop a finished lane session that is still `working`.
 3. Run `/devflow:doctor` and check **Waiting on you** for the next action. Doctor also reports the **Automatically delete head branches** setting.
 4. After a plugin update, run `/devflow:init --upgrade` to review template and config changes. Restart active Autopilot loops to load the updated skill.
 

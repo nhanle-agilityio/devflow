@@ -103,7 +103,7 @@ const stageCalls = (run, prefix) => run.calls.filter(({ label }) => label.starts
 function promptFor(run, prefix) {
   const [call] = stageCalls(run, prefix);
   assert.ok(call, 'expected a ' + prefix + ' call: ' + (run.entry.reason || run.entry.status));
-  return call.prompt;
+  return require('./engine-harness.cjs').expand(call.prompt);
 }
 function noBlock(run) {
   assert.ok(!stageCalls(run, 'blocked').length, 'unexpected block: ' + run.entry.reason);
@@ -112,10 +112,8 @@ function assertRunErrorBug(run) {
   const bugs = run.calls.filter(({ label, prompt }) => /bug/i.test(label) || prompt.includes('<!-- devflow-run-error #7 -->'));
   assert.equal(bugs.length, 1, 'expected one run-error bug call');
 }
-function jsonPayload(prompt, marker) {
-  const start = "<<'" + marker + "'\n";
-  assert.ok(prompt.includes(start), 'missing ' + marker + ' payload');
-  return JSON.parse(prompt.split(start)[1].split('\n' + marker)[0]);
+function jsonPayload(prompt) {
+  return require('./engine-harness.cjs').payloadOf(prompt);
 }
 
 

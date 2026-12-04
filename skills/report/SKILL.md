@@ -44,7 +44,7 @@ node "${CLAUDE_PLUGIN_ROOT}/bin/devflow-digest" <<'DEVFLOW_DIGEST_JSON'
 DEVFLOW_DIGEST_JSON
 ```
 
-Print the Markdown from stdout. On a failed read or render, report the error for that epic. Daily mode posts nothing and creates no artifact.
+Print the Markdown from stdout. When the renderer prints a skip result (`"skip":true`, every section empty), print "Nothing to report for epic #<epic>." instead (this is the skip case). On a failed read or render, report the error for that epic. Daily mode posts nothing and creates no artifact.
 
 ## 1. Collect
 

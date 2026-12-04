@@ -132,6 +132,8 @@ function allowPlan(config, opts = {}) {
   // Preflight and the running-session check of dispatch and autopilot.
   rules.add('Bash(claude --version)');
   rules.add('Bash(claude agents --json:*)');
+  // Autopilot stops a finished lane session that stays working; `claude stop` takes only the session id.
+  rules.add('Bash(claude stop:*)');
   rules.add(`Bash(git push -u ${remote}:*)`);
   rules.add(`Bash(git push ${remote}:*)`);
   // The read-only reviewer reads the issue with this and nothing else from gh.
