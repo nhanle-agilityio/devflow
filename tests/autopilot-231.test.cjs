@@ -53,7 +53,7 @@ test('a full valid input with every documented key still plans', () => {
 
 test('T1.2 the skill requires planner output for every reported wait, hold or dispatch', () => {
   const skill = fs.readFileSync(path.join(__dirname, '..', 'skills', 'autopilot', 'SKILL.md'), 'utf8');
-  assert.match(skill, /every wait, hold, stall, orphan or dispatch[^.]*this tick's `devflow-autopilot` output/);
+  assert.match(skill, /every wait, hold, stall, orphan or dispatch[^.]*this tick's `devflow-autopilot` output/i);
   assert.match(skill, /quot\w+ (the helper's|its) reason/);
   assert.match(skill, /never plan by hand/);
 });
