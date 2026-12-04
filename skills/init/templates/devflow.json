@@ -68,6 +68,9 @@
   "verify": {
     // Subset of "http" | "browser"; [] disables verification.
     "modes": ["http", "browser"],
+    // {port} in run and url (for example "npm run dev -- --port {port}" and "http://localhost:{port}") makes the verify
+    // lock pick a free port per run, so a server left running elsewhere cannot block Verify. It needs "lock": true.
+    // Without {port}, Verify returns ran=false naming the PID and command when something else holds the url's port.
     "devServer": { "run": "npm run dev", "url": "http://localhost:3000", "readyTimeoutSec": 60 },
     // "playwright" (Playwright MCP) or "chrome" (Claude in Chrome)
     "browserTool": "playwright",

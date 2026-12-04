@@ -1400,6 +1400,8 @@ Return the same structure as the implement stage; "commits" lists only the commi
 
 function verifyPrompt(issue, branch, impl, head) {
   const dev = verifyCfg.devServer
+  const usesPort = /\{port\}/.test(`${dev?.run} ${dev?.url}`)
+  const lk = verifyCfg.lock !== false
   const modes = verifyCfg.modes.join(', ')
   const browser =
     verifyCfg.browserTool === 'chrome'
@@ -1416,14 +1418,17 @@ Implementation summary: ${impl.summary}
 Read \`git rev-parse HEAD\` before starting and again when finished. Return the unchanged commit in head. ${head ? `Verify only the checked commit ${head}. ` : ''}If the commit is unavailable or changes, return ran=false with the reason.
 
 Allowed modes: ${modes}.
-${dev ? `Dev server: poll ${dev.url} until it answers (give up after ${dev.readyTimeoutSec || 60} seconds).` : 'No dev server is configured: set ran=false and explain in notes.'}
+${dev ? `Dev server: poll ${lk ? 'the url printed by `lock serve`' : dev.url} until it answers (give up after ${dev.readyTimeoutSec || 60} seconds).` : 'No dev server is configured: set ran=false and explain in notes.'}
 
 Steps:
-${verifyCfg.lock !== false ? `0. Run \`${runCommand('lock', ['acquire', '--name', 'verify', '--supervise'])}\` as a background Bash task for this Verify operation. Read its first JSON line from the task output file. Save its token. If acquired=false, return ran=false with notes "verify lock busy". If ok=false, return ran=false with the error. Before each criterion or test row, run \`${runCommand('lock', ['renew', '--name', 'verify', '--token'])} <token>\` and stop if renewed is false.
-` : ''}1. Start the dev server in the background with ${verifyCfg.lock !== false ? `\`${runCommand('lock', ['serve', '--name', 'verify', '--token'])} <token>\` using the returned token` : `\`${dev?.run || ''}\``} and wait until the URL answers.
+${lk ? `0. Run \`${runCommand('lock', ['acquire', '--name', 'verify', '--supervise'])}\` as a background Bash task for this Verify operation. Read its first JSON line from the task output file. Save its token. If acquired=false, return ran=false with notes "verify lock busy". If ok=false, return ran=false with the error. Before each criterion or test row, run \`${runCommand('lock', ['renew', '--name', 'verify', '--token'])} <token>\` and stop if renewed is false.
+` : ''}${lk
+  ? `1. Start the dev server in the background with \`${runCommand('lock', ['serve', '--name', 'verify', '--token'])} <token>\`. Read its FIRST JSON line from the output file. With portInUse: stop and release as in step 4, return ran=false with notes on ONE line naming port, PID and command, e.g. "port 8000 held by PID 44806 (uvicorn app:app)". Else poll that url.`
+  : usesPort ? '1. {port} in run or url: return ran=false, notes "{port} needs verify.lock".'
+  : `1. Start the dev server in the background with \`${dev?.run || ''}\` and wait until the URL answers.`}
 2. Walk EVERY acceptance criterion of the issue, and every "Test cases" row with level "http" or "e2e" if the issue has that table. mode "http": call the API with curl and compare status and body to the criterion. mode "browser": use ${browser} to navigate, act as the user, and read the page (accessibility tree or text) to check the visible result; take screenshots only for your own check. Use whichever allowed mode fits each criterion and report the mode(s) used.
 3. Record each step as action / expected / actual / pass.
-4. ALWAYS stop the server, even on failure.${verifyCfg.lock !== false ? ` Run \`${runCommand('lock', ['stop', '--name', 'verify', '--token'])} <token>\`, then \`${runCommand('lock', ['release', '--name', 'verify', '--token'])} <token>\` with the same token.` : ''} Check that nothing is left listening on the port.
+4. ALWAYS stop the server, even on failure.${lk ? ` Run \`${runCommand('lock', ['stop', '--name', 'verify', '--token'])} <token>\`, then \`${runCommand('lock', ['release', '--name', 'verify', '--token'])} <token>\` with the same token.` : ''} Check that nothing is left listening on the port.
 5. Do not edit or commit any file, and do not push.
 If you cannot run verification at all (server never started, tool unavailable), return ran=false with the reason in notes; a failure of the code under test is ran=true with pass=false steps.`
 }

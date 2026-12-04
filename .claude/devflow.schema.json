@@ -163,8 +163,8 @@
           "required": ["run", "url"],
           "additionalProperties": false,
           "properties": {
-            "run": { "type": "string", "minLength": 1 },
-            "url": { "type": "string", "minLength": 1 },
+            "run": { "type": "string", "minLength": 1, "description": "Command that starts the dev server. May contain {port}: the verify lock then picks a free port per run and substitutes it here and in url (needs verify.lock)." },
+            "url": { "type": "string", "minLength": 1, "description": "Address Verify polls until the server answers. May contain {port}, replaced like in run. Without {port}, Verify refuses to start when a process it did not start already listens on this port." },
             "readyTimeoutSec": { "type": "integer", "minimum": 1, "default": 60 }
           }
         },
